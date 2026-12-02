@@ -1,6 +1,11 @@
-import type { Api, Model } from "@earendil-works/pi-ai";
-import { describe, expect, it } from "vitest";
+import { isRetryableAssistantError, type Api, type Model } from "@earendil-works/pi-ai";
+import { fileURLToPath } from "node:url";
+import { describe, expect, it, vi } from "vitest";
 
+import fs from "node:fs";
+import path from "node:path";
+import os from "node:os";
+import { AntigravityAcpError } from "../src/acp/errors.js";
 import { PiEventWriter } from "../src/stream/pi-events.js";
 
 const model: Model<Api> = {
@@ -34,6 +39,53 @@ describe("PiEventWriter", () => {
 			"text_end",
 			"done",
 		]);
+	});
+
+	it("never inlines gateway diagnostics when log storage is unavailable", () => {
+		const root = fs.mkdtempSync(path.join(os.tmpdir(), "gateway-error-"));
+		try {
+			const blocked = path.join(root, "file");
+			fs.writeFileSync(blocked, "");
+			vi.stubEnv("PI_CODING_AGENT_DIR", blocked);
+			const writer = new PiEventWriter(model);
+			writer.fail(new AntigravityAcpError("model", "Antigravity model service temporarily unavailable (HTTP 502): PRIVATE_DETAIL"));
+			expect(writer.message.errorMessage).toBe("Gateway service unavailable (HTTP 502); could not write diagnostic log.");
+		} finally {
+			vi.unstubAllEnvs();
+			fs.rmSync(root, { recursive: true, force: true });
+		}
+	});
+
+	it("keeps a short retryable capacity hint and writes the 503 diagnostics to a private file", () => {
+		const root = fs.mkdtempSync(path.join(os.tmpdir(), "capacity-error-"));
+		try {
+			vi.stubEnv("PI_CODING_AGENT_DIR", root);
+			const writer = new PiEventWriter(model);
+			const detail = "Antigravity model service temporarily unavailable (HTTP 503): No capacity available for model.\n" +
+				"upstream diagnostic ".repeat(120) + "\naccess_token=ya29.fake-secret-access-token";
+			writer.fail(new AntigravityAcpError("model", detail));
+			const summary = writer.message.errorMessage!;
+			expect(summary.length).toBeLessThan(400);
+			expect(summary).toContain("/model");
+			expect(summary).not.toContain("upstream diagnostic");
+			expect(isRetryableAssistantError(writer.message)).toBe(true);
+			const log = fileURLToPath(summary.split("\n").at(-1)!);
+			const diagnostics = fs.readFileSync(log, "utf8");
+			expect(diagnostics).toContain("upstream diagnostic");
+			expect(diagnostics).toContain("access_token=<redacted>");
+			expect(diagnostics).not.toContain("ya29.fake-secret-access-token");
+			if (process.platform !== "win32") expect(fs.statSync(log).mode & 0o777).toBe(0o600);
+		} finally {
+			vi.unstubAllEnvs();
+			fs.rmSync(root, { recursive: true, force: true });
+		}
+	});
+
+	it("leaves an unrelated 503 unchanged", () => {
+		const writer = new PiEventWriter(model);
+		const detail = "Antigravity model service temporarily unavailable (HTTP 503): maintenance";
+		writer.fail(new AntigravityAcpError("model", detail));
+		expect(writer.message.errorMessage).toBe(detail);
 	});
 
 	it("emits a valid empty response", async () => {
