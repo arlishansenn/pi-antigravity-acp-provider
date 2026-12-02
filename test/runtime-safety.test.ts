@@ -8,7 +8,7 @@ import os from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { Type } from "typebox";
-import { afterEach, describe, expect, it, vi } from "vitest";
+import { afterEach, describe, expect, it, onTestFinished, vi } from "vitest";
 import { AntigravityAcpConnection } from "../src/acp/connection.js";
 import { AcpSessionStore } from "../src/acp/session-store.js";
 import { AntigravityRuntime, PERMISSION_TOOL_NAME, PERMISSION_RESULT_KIND } from "../src/runtime.js";
@@ -681,17 +681,23 @@ describe("quota exhaustion", () => {
 		const fixture = setup();
 		const store = new AcpSessionStore(path.join(fixture.root, "sessions.json"));
 		const { runtime } = setup("upstream-unavailable", "yolo", store);
+		vi.stubEnv("PI_CODING_AGENT_DIR", fixture.root);
+		onTestFinished(() => { vi.unstubAllEnvs(); });
 		const sessionKey = `unavailable-${statusCode}`;
 		const first = await Promise.race([
 			turn(runtime, [user(`status ${statusCode} proxy-timeout echo billing recover-on-respawn`)], sessionKey),
 			new Promise<never>((_, reject) => setTimeout(() => reject(new Error("prompt stalled instead of failing fast")), 2_000)),
 		]);
 		expect(first.stopReason).toBe("error");
-		expect(first.errorMessage).toContain(
-			`Antigravity model service temporarily unavailable (HTTP ${statusCode}): Bad Gateway: Failed to connect to backend API; Proxy failed to connect to CCPA API: Socket operation failed to CCPA API: The read operation timed out; agy retried 2 times, next retry in 5.22s, without a reply:`,
-		);
-		expect(first.errorMessage).toContain("access_token=<redacted>");
-		expect(first.errorMessage).not.toContain("ya29.fake-secret-access-token");
+		expect(first.errorMessage).toMatch(/^file:\/\/\S+\.log$/u);
+		const log = fileURLToPath(first.errorMessage!);
+		expect(path.dirname(log)).toBe(path.join(fixture.root, "antigravity-acp-provider", "errors"));
+		const details = fs.readFileSync(log, "utf8");
+		expect(details).toContain(`HTTP ${statusCode}`);
+		expect(details).toContain("Proxy failed to connect to CCPA API");
+		expect(details).toContain("access_token=<redacted>");
+		expect(details).not.toContain("ya29.fake-secret-access-token");
+		if (process.platform !== "win32") expect(fs.statSync(log).mode & 0o777).toBe(0o600);
 		expect(isRetryableAssistantError(first)).toBe(true);
 		expect((await runtime.snapshot()).bindings).toBe(0);
 		expect(store.get(sessionKey)?.messageCount ?? 0).toBe(0);

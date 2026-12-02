@@ -9,6 +9,7 @@ import {
 } from "@earendil-works/pi-ai";
 
 import { AntigravityAcpError, errorMessage } from "../acp/errors.js";
+import { gatewayErrorMessage } from "./gateway-error.js";
 import { isJsonObject } from "./json.js";
 import { emptyUsage } from "./usage.js";
 
@@ -91,7 +92,7 @@ export class PiEventWriter {
 		this.closeOpen();
 		this.terminal = true;
 		this.message.stopReason = aborted ? "aborted" : "error";
-		this.message.errorMessage = errorMessage(cause);
+		this.message.errorMessage = aborted ? errorMessage(cause) : gatewayErrorMessage(cause);
 		this.stream.push({
 			type: "error",
 			reason: aborted ? "aborted" : "error",
