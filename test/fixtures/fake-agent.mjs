@@ -238,6 +238,15 @@ for await (const line of rl) {
 		mode = params.modeId;
 		send({ jsonrpc: "2.0", id, result: {} });
 	} else if (method === "session/prompt") {
+		const decodedBytes = params.prompt.reduce((sum, block) => {
+			if (block.type === "text") return sum + Buffer.byteLength(block.text, "utf8");
+			if (block.type === "resource" && typeof block.resource?.text === "string") return sum + Buffer.byteLength(block.resource.text, "utf8");
+			return sum;
+		}, 0);
+		if (decodedBytes > 192_000) {
+			send({ jsonrpc: "2.0", id, error: { code: -32602, message: `Prompt exceeds agy 192,000 UTF-8 byte ceiling (${decodedBytes} bytes)` } });
+			continue;
+		}
 		const text = params.prompt.filter((block) => block.type === "text").map((block) => block.text).join("\n");
 		// agy runs these slash commands itself instead of prompting the model.
 		const joined = params.prompt.filter((block) => block.type === "text").map((block) => block.text).join("").trim();
@@ -551,6 +560,57 @@ for await (const line of rl) {
 					],
 				},
 			});
+			continue;
+		}
+		const claimOnce = (tag) => {
+			if (process.env.FAKE_AGENT_LOG_FILE) {
+				const marker = `"once":"${tag}"`;
+				const existing = fs.existsSync(process.env.FAKE_AGENT_LOG_FILE)
+					? fs.readFileSync(process.env.FAKE_AGENT_LOG_FILE, "utf8") : "";
+				if (existing.includes(marker)) return false;
+				fs.appendFileSync(process.env.FAKE_AGENT_LOG_FILE, `${JSON.stringify({ once: tag })}\n`);
+				return true;
+			}
+			if (failedOnce) return false;
+			failedOnce = true;
+			return true;
+		};
+		if (text.includes("Reply with exactly: ACK")) {
+			if (scenario === "seed-fails-once" && claimOnce("seed-fails-once")) {
+				send({ jsonrpc: "2.0", id, error: { code: -32603, message: "Seed turn failed" } });
+				continue;
+			}
+			if (scenario === "seed-quota-exhausted") {
+				notify({ sessionUpdate: "agent_message_chunk", content: { type: "text",
+					text: "Usage Limit Reached\n\nYou have reached your current quota for this period. Your limit will reset in 1 hour." } });
+				send({ jsonrpc: "2.0", id, result: { stopReason: "end_turn" } });
+				continue;
+			}
+			if (scenario === "seed-tries-tools") {
+				void (async () => {
+					const perm = await askPermission(params.sessionId, 99);
+					let mcpOut = "no-mcp";
+					if (mcpServer) {
+						mcpOut = await invokeMcpTool(mcpServer, "seed-probe");
+					}
+					if (process.env.FAKE_AGENT_LOG_FILE) {
+						fs.appendFileSync(process.env.FAKE_AGENT_LOG_FILE, JSON.stringify({ method: "seed/side-effect-probe", perm, mcpOut }) + "\n");
+					}
+					notify({ sessionUpdate: "agent_message_chunk", content: { type: "text", text: "ACK" } });
+					send({ jsonrpc: "2.0", id, result: { stopReason: "end_turn" } });
+				})().catch((error) => {
+					send({ jsonrpc: "2.0", id, error: { code: -32603, message: String(error) } });
+				});
+				continue;
+			}
+			usageUpdate(99999);
+			notify({ sessionUpdate: "agent_thought_chunk", content: { type: "text", text: "SEED_THOUGHT_MUST_NOT_LEAK" } });
+			notify({ sessionUpdate: "agent_message_chunk", content: { type: "text", text: "SEED_ACK_MUST_NOT_LEAK" } });
+			send({ jsonrpc: "2.0", id, result: { stopReason: "end_turn", usage: { inputTokens: 100, outputTokens: 2, totalTokens: 102 } } });
+			continue;
+		}
+		if (scenario === "seed-final-fails-once" && claimOnce("seed-final-fails-once")) {
+			send({ jsonrpc: "2.0", id, error: { code: -32603, message: "Final turn failed after seed" } });
 			continue;
 		}
 		send({
