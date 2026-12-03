@@ -71,6 +71,7 @@ export function buildPromptParts(
 	fresh: boolean,
 	unseenStart?: number,
 	heldBack: Message[] = [],
+	instructionUpdate?: string,
 ): PromptParts {
 	const latestIndex = findLatestUserIndex(context.messages);
 	if (latestIndex < 0) throw new AntigravityAcpError("invalid_input", "No user message to send to Antigravity ACP");
@@ -97,9 +98,17 @@ export function buildPromptParts(
 		if (history) sections.push(history);
 		if (sections.length) prompt.push(contextResource("context", sections.join("\n\n---\n\n")));
 	} else {
+		if (instructionUpdate) {
+			prompt.push(contextResource("instructions-update", instructionUpdate));
+		}
 		const requestRendered = !(hasTrailingResults && unseenStart !== undefined && unseenStart > latestIndex);
 		const held = heldBack.filter((message) => !(requestRendered && message === latest));
-		if (held.length > 0) prompt.push(contextResource("held-back", [HELD_BACK_HEADING, ...held.map((message) => renderHistoryMessage(message, "attached"))].join(ENTRY_SEPARATOR)));
+		if (held.length > 0) {
+			prompt.push(contextResource(
+				"held-back",
+				(prompt.length > 0 ? REQUEST_BOUNDARY : "") + [HELD_BACK_HEADING, ...held.map((message) => renderHistoryMessage(message, "attached"))].join(ENTRY_SEPARATOR),
+			));
+		}
 		for (const message of held) {
 			if (!Array.isArray(message.content)) continue;
 			for (const block of message.content) {
@@ -115,7 +124,7 @@ export function buildPromptParts(
 	// A warm session which already received this request only needs new results
 	// and a continuation. Resending its text/images could restart completed work.
 	if (!fresh && hasTrailingResults && unseenStart !== undefined && unseenStart > latestIndex) {
-		prompt.push({ type: "text", text: WARM_CONTINUATION });
+		prompt.push({ type: "text", text: (prompt.length > 0 ? REQUEST_BOUNDARY : "") + WARM_CONTINUATION });
 		return { prompt, messageCount: context.messages.length };
 	}
 	// The active request is an explicit user turn, never solely untrusted,

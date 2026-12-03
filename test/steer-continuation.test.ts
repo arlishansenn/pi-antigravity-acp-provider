@@ -17,7 +17,6 @@ const model: Model<"antigravity-acp"> = {
 	cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 }, contextWindow: 1_000_000, maxTokens: 8192,
 };
 const tools = [{ name: "echo", description: "Echo", parameters: Type.Object({ text: Type.String() }) }];
-const SYSTEM_HEAD = 1;
 const roots: string[] = [];
 const runtimes: AntigravityRuntime[] = [];
 afterEach(async () => {
@@ -77,7 +76,7 @@ describe("mid-turn steer arriving in the same continuation as tool or permission
 		expect(continued.stopReason).toBe("stop");
 		for (const answer of answers.filter((entry) => entry.toolName === "echo")) expect(acpEcho(continued)).toContain((answer.content[0] as { text: string }).text);
 		expect(acpEcho(continued).split(STEER)).toHaveLength(2);
-		expect(acpLedger("steer-tool")).toBe(SYSTEM_HEAD + [...beforeSteer, steer].length);
+		expect(acpLedger("steer-tool")).toBe([...beforeSteer, steer].length);
 
 		const next = await drain(runtime.stream(model, { tools, messages: [...beforeSteer, steer, continued, user("next turn", 5)] }, options));
 		expect(next.stopReason).toBe("stop");
@@ -99,7 +98,7 @@ describe("mid-turn steer arriving in the same continuation as tool or permission
 		const continued = await drain(runtime.stream(model, { tools, messages: [...beforeSteer, steer] }, options));
 		expect(continued.stopReason).toBe("stop");
 		expect(acpEcho(continued)).toContain("Decision: selected");
-		expect(acpLedger("steer-perm")).toBe(SYSTEM_HEAD + [...beforeSteer, steer].length);
+		expect(acpLedger("steer-perm")).toBe([...beforeSteer, steer].length);
 
 		const next = await drain(runtime.stream(model, { tools, messages: [...beforeSteer, steer, continued, user("next turn", 5)] }, options));
 		expect(next.stopReason).toBe("stop");

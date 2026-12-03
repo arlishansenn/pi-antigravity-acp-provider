@@ -396,7 +396,7 @@ describe("session lifecycle", () => {
 });
 
 describe("instruction updates during continuations", () => {
-	it.each([false, true])("rebuilds with changed instructions instead of pretending they reached ACP (restart=%s)", async (restart) => {
+	it.each([false, true])("keeps the warm session and delivers changed instructions on the next turn (restart=%s)", async (restart) => {
 		const fixture = setup();
 		const store = new AcpSessionStore(path.join(fixture.root, "sessions.json"));
 		const firstRuntime = setup(undefined, "yolo", store);
@@ -409,18 +409,29 @@ describe("instruction updates during continuations", () => {
 			{ role: "system", content: "UPDATED_RULE", timestamp: 3 },
 		] });
 		const second = await drain(firstRuntime.runtime.stream(model, context, { sessionId: "rules", apiKey: "test-key" }));
-		expect(second.stopReason).toBe("stop"); expect(store.get("rules")).toBeUndefined();
+		expect(second.stopReason).toBe("stop");
+		const savedAfterSecond = store.get("rules");
+		expect(savedAfterSecond).toBeDefined();
+		expect(savedAfterSecond?.instructionsFingerprint).toBeDefined();
 		const next = restart ? setup(undefined, "yolo", store) : firstRuntime;
 		if (restart) await firstRuntime.runtime.close();
 		const third = await drain(next.runtime.stream(model, normalizeContext({ messages: [...context.messages, second, user("next", 4)] }), { sessionId: "rules", apiKey: "test-key" }));
 		expect(third.stopReason).toBe("stop");
 		const prompts = next.entries().filter((entry) => entry.method === "session/prompt");
 		expect(JSON.stringify(prompts.at(-1)?.prompt)).toContain("UPDATED_RULE");
-		if (!restart) expect(firstRuntime.connections).toHaveLength(2);
+		expect(JSON.stringify(prompts.at(-1)?.prompt)).toContain("instructions-update");
+		if (!restart) {
+			expect(firstRuntime.connections).toHaveLength(1);
+		} else {
+			// Restart resumes the existing ACP session and falls back to full instruction replacement.
+			expect(next.entries().some((entry) => entry.method === "session/resume")).toBe(true);
+			expect(next.entries().some((entry) => entry.method === "session/new")).toBe(false);
+			expect(JSON.stringify(prompts.at(-1)?.prompt)).toContain("replace all earlier Pi session instructions");
+		}
 	});
 
-	it("preserves instructions arriving during a permission continuation", async () => {
-		const { runtime, entries } = setup();
+	it("preserves instructions arriving during a permission continuation without recreating the session", async () => {
+		const { runtime, connections, entries } = setup();
 		const context = normalizeContext({ systemPrompt: "ORIGINAL", messages: [user("permission")] });
 		const first = await drain(runtime.stream(model, context, { sessionId: "permission-rules", apiKey: "test-key" }));
 		const call = first.content.find((block) => block.type === "toolCall");
@@ -433,7 +444,79 @@ describe("instruction updates during continuations", () => {
 		const second = await drain(runtime.stream(model, resumed, { sessionId: "permission-rules", apiKey: "test-key" }));
 		expect(second.stopReason).toBe("stop");
 		await drain(runtime.stream(model, normalizeContext({ messages: [...resumed.messages, second, user("next", 4)] }), { sessionId: "permission-rules", apiKey: "test-key" }));
+		expect(connections).toHaveLength(1);
 		expect(JSON.stringify(entries().filter((entry) => entry.method === "session/prompt").at(-1)?.prompt)).toContain("NEW_RULE");
+	});
+
+	it("sends a compact unified diff instead of resending a huge system prompt or recreating the session", async () => {
+		const { runtime, connections, entries } = setup();
+		const lines = Array.from({ length: 600 }, (_, i) => `Directive ${i}: ${"a".repeat(80)}`);
+		const initialPrompt = lines.join("\n");
+		const updatedLines = [...lines];
+		updatedLines[300] = "Directive 300: SMALL_DELTA_MARKER";
+		const updatedPrompt = updatedLines.join("\n");
+
+		const turn1User = user("turn 1");
+		const first = await drain(runtime.stream(model, { systemPrompt: initialPrompt, messages: [turn1User] }, { sessionId: "big-diff", apiKey: "test-key" }));
+		expect(first.stopReason).toBe("stop");
+
+		const turn2User = user("turn 2", 3);
+		const second = await drain(runtime.stream(model, {
+			systemPrompt: updatedPrompt,
+			messages: [turn1User, first, turn2User],
+		}, { sessionId: "big-diff", apiKey: "test-key" }));
+		expect(second.stopReason).toBe("stop");
+
+		const third = await drain(runtime.stream(model, normalizeContext({
+			systemPrompt: updatedPrompt,
+			messages: [
+				turn1User,
+				first,
+				turn2User,
+				second,
+				{ role: "system", content: "APPENDED_DIRECTIVE_MARKER", timestamp: 4 },
+				user("turn 3", 5),
+			],
+		}), { sessionId: "big-diff", apiKey: "test-key" }));
+		expect(third.stopReason).toBe("stop");
+		expect(connections).toHaveLength(1);
+
+		const prompts = entries().filter((entry) => entry.method === "session/prompt");
+		expect(prompts).toHaveLength(3);
+		const secondPayload = JSON.stringify(prompts[1]?.prompt);
+		expect(secondPayload).toContain("# Updated Pi session instructions (diff)");
+		expect(secondPayload).toContain("+Directive 300: SMALL_DELTA_MARKER");
+		expect(secondPayload.length).toBeLessThan(2_000);
+
+		const thirdPayload = JSON.stringify(prompts[2]?.prompt);
+		expect(thirdPayload).toContain("# Updated Pi session instructions (diff)");
+		expect(thirdPayload).toContain("+APPENDED_DIRECTIVE_MARKER");
+		expect(thirdPayload.length).toBeLessThan(2_000);
+	});
+
+	it("retries delivering an instruction update when the prompt fails before completion", async () => {
+		const { runtime, connections, entries } = setup();
+		const firstContext = normalizeContext({ systemPrompt: "RULE_V1", messages: [user("turn 1")] });
+		const first = await drain(runtime.stream(model, firstContext, { sessionId: "retry-inst", apiKey: "test-key" }));
+		expect(first.stopReason).toBe("stop");
+
+		const retryContext = normalizeContext({
+			messages: [
+				...firstContext.messages,
+				first,
+				{ role: "system", content: "RULE_V2_MUST_NOT_BE_DROPPED", timestamp: 2 },
+				user("fail-once then succeed", 3),
+			],
+		});
+		const failed = await drain(runtime.stream(model, retryContext, { sessionId: "retry-inst", apiKey: "test-key" }));
+		expect(failed.stopReason).toBe("error");
+
+		const retried = await drain(runtime.stream(model, retryContext, { sessionId: "retry-inst", apiKey: "test-key" }));
+		expect(retried.stopReason).toBe("stop");
+		expect(connections).toHaveLength(1);
+		const prompts = entries().filter((entry) => entry.method === "session/prompt");
+		expect(prompts).toHaveLength(3);
+		expect(JSON.stringify(prompts[2]?.prompt)).toContain("RULE_V2_MUST_NOT_BE_DROPPED");
 	});
 
 	it("reports oversized instructions as a stream error before spawning", async () => {
@@ -441,6 +524,60 @@ describe("instruction updates during continuations", () => {
 		const message = await drain(runtime.stream(model, { systemPrompt: "x".repeat(270000), messages: [user("hello")] }));
 		expect(message.errorMessage).toContain("system instructions exceed");
 		expect(connections).toHaveLength(0);
+	});
+});
+
+describe("between-turn tool changes", () => {
+	const extraTool = { name: "extra", description: "Extra tool", parameters: Type.Object({ text: Type.String() }) };
+
+	it.each([
+		{ scenario: undefined, expectedMethod: "session/resume", expectPreserved: true },
+		{ scenario: "resume-fails", expectedMethod: "session/load", expectPreserved: true },
+		{ scenario: "resume-and-load-fail", expectedMethod: "session/new", expectPreserved: false },
+	])("reattaches with updated MCP tools via $expectedMethod (scenario=$scenario)", async ({ scenario, expectedMethod, expectPreserved }) => {
+		const { runtime, connections, entries } = setup(scenario);
+		const firstContext = normalizeContext({ systemPrompt: "KEEP_ME", tools, messages: [user("turn 1")] });
+		const first = await drain(runtime.stream(model, firstContext, { sessionId: `tools-${expectedMethod}`, apiKey: "test-key" }));
+		expect(first.stopReason).toBe("stop");
+		const firstSessionId = (await runtime.snapshot()).processes[0]?.sessionId;
+
+		const updatedTools = [...tools, extraTool];
+		const secondContext = normalizeContext({
+			systemPrompt: "KEEP_ME",
+			tools: updatedTools,
+			messages: [...firstContext.messages, first, user("bridge tool pi_extra", 2)],
+		});
+		const toolTurn = await drain(runtime.stream(model, secondContext, { sessionId: `tools-${expectedMethod}`, apiKey: "test-key" }));
+		expect(toolTurn.stopReason).toBe("toolUse");
+		const call = toolTurn.content.find((block) => block.type === "toolCall");
+		expect(call).toMatchObject({ type: "toolCall", name: "extra" });
+		if (call?.type !== "toolCall") throw new Error("missing extra tool call");
+
+		const finished = await drain(runtime.stream(model, normalizeContext({
+			systemPrompt: "KEEP_ME",
+			tools: updatedTools,
+			messages: [
+				...secondContext.messages,
+				toolTurn,
+				{ role: "toolResult", toolCallId: call.id, toolName: call.name, content: [{ type: "text", text: "extra-ok" }], isError: false, timestamp: 3 },
+			],
+		}), { sessionId: `tools-${expectedMethod}`, apiKey: "test-key" }));
+		expect(finished.stopReason).toBe("stop");
+		expect(finished.content.find((block) => block.type === "text")).toMatchObject({ text: "extra-ok" });
+		expect(connections).toHaveLength(2);
+		expect((await runtime.snapshot()).processes[0]?.sessionId).toBe(firstSessionId);
+
+		const log = entries();
+		const prompts = log.filter((entry) => entry.method === "session/prompt");
+		expect(prompts).toHaveLength(2);
+		if (expectPreserved) {
+			expect(log.filter((entry) => entry.method === "session/new")).toHaveLength(1);
+			expect(log.some((entry) => entry.method === expectedMethod)).toBe(true);
+			expect(JSON.stringify(prompts[1]?.prompt)).not.toContain("# Prior conversation");
+		} else {
+			expect(log.filter((entry) => entry.method === "session/new")).toHaveLength(2);
+			expect(JSON.stringify(prompts[1]?.prompt)).toContain("# Prior conversation");
+		}
 	});
 });
 
@@ -1199,7 +1336,9 @@ describe("closed connection eviction and retry recovery", () => {
 		const stalled = await drain(runtime.stream(model, contContext, { sessionId: "cont-retry", apiKey: "test-key" }));
 		expect(stalled.stopReason).toBe("error");
 		expect(stalled.errorMessage).toContain("timed out");
-		expect(store.get("cont-retry")?.messageCount).toBe(contContext.messages.length);
+		expect(store.get("cont-retry")?.messageCount).toBe(
+			contContext.messages.filter((message) => message.role !== "system").length,
+		);
 
 		// Retry on the restored session must send only WARM_CONTINUATION without external-delta or duplicate user prompt.
 		const retried = await drain(runtime.stream(model, contContext, { sessionId: "cont-retry", apiKey: "test-key" }));

@@ -247,9 +247,16 @@ describe("AntigravityRuntime", () => {
 		}
 	});
 
-	it("recreates a warm session when transcript instructions change", async () => {
+	it("keeps a warm session and delivers updated instructions when transcript instructions change", async () => {
+		const directory = fs.mkdtempSync(path.join(os.tmpdir(), "antigravity-inst-delta-"));
+		const logFile = path.join(directory, "agent.log");
 		const runtime = new AntigravityRuntime(
-			(options) => new AntigravityAcpConnection({ ...options, command: process.execPath, args: [fakeAgent] }),
+			(options) => new AntigravityAcpConnection({
+				...options,
+				command: process.execPath,
+				args: [fakeAgent],
+				env: { ...options.env, FAKE_AGENT_LOG_FILE: logFile },
+			}),
 		);
 		const firstContext = normalizeContext({
 			systemPrompt: "Original instructions",
@@ -258,7 +265,8 @@ describe("AntigravityRuntime", () => {
 		try {
 			const first = runtime.stream(model, firstContext, { sessionId: "system-delta", apiKey: "test-key" });
 			for await (const _event of first.stream) void _event;
-			const generation = (await runtime.snapshot()).processes[0]?.generation;
+			const firstSnapshot = (await runtime.snapshot()).processes[0];
+
 			const second = runtime.stream(model, normalizeContext({
 				messages: [
 					...firstContext.messages,
@@ -269,9 +277,37 @@ describe("AntigravityRuntime", () => {
 			}), { sessionId: "system-delta", apiKey: "test-key" });
 			for await (const _event of second.stream) void _event;
 			expect(second.message.stopReason).toBe("stop");
-			expect((await runtime.snapshot()).processes[0]?.generation).not.toBe(generation);
+			const secondSnapshot = (await runtime.snapshot()).processes[0];
+			expect(secondSnapshot?.generation).toBe(firstSnapshot?.generation);
+			expect(secondSnapshot?.sessionId).toBe(firstSnapshot?.sessionId);
+
+			const prompts = fs.readFileSync(logFile, "utf8").trim().split("\n")
+				.map((line) => JSON.parse(line) as { method: string; prompt?: unknown })
+				.filter((entry) => entry.method === "session/prompt");
+			expect(prompts).toHaveLength(2);
+			expect(JSON.stringify(prompts[1]?.prompt)).toContain("Updated instructions");
+			expect(JSON.stringify(prompts[1]?.prompt)).toContain("instructions-update");
+
+			// Also verify adding instructions on turn 2 when turn 1 had none keeps the warm session.
+			const bareFirst = runtime.stream(model, normalizeContext({
+				messages: [{ role: "user", content: "start bare", timestamp: 1 }],
+			}), { sessionId: "bare-to-system", apiKey: "test-key" });
+			for await (const _event of bareFirst.stream) void _event;
+			const bareGen = (await runtime.snapshot()).processes.find((p) => p.key === "sid:bare-to-system")?.generation;
+			const bareSecond = runtime.stream(model, normalizeContext({
+				messages: [
+					{ role: "user", content: "start bare", timestamp: 1 },
+					bareFirst.message,
+					{ role: "system", content: "Added later", timestamp: 2 },
+					{ role: "user", content: "follow up", timestamp: 3 },
+				],
+			}), { sessionId: "bare-to-system", apiKey: "test-key" });
+			for await (const _event of bareSecond.stream) void _event;
+			expect(bareSecond.message.stopReason).toBe("stop");
+			expect((await runtime.snapshot()).processes.find((p) => p.key === "sid:bare-to-system")?.generation).toBe(bareGen);
 		} finally {
 			await runtime.close();
+			fs.rmSync(directory, { recursive: true, force: true });
 		}
 	});
 

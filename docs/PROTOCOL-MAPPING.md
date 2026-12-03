@@ -83,7 +83,7 @@ ACP v1 prompt has no independent Pi-equivalent system role. On a fresh binding, 
 }
 ```
 
-Only use it when `promptCapabilities.embeddedContext` is advertised; otherwise prepend a clearly delimited text section. Never resend it unchanged to a warm session.
+Only use it when `promptCapabilities.embeddedContext` is advertised; otherwise prepend a clearly delimited text section. Never resend unchanged instructions to a warm session. When system instructions change between completed turns on a warm session, prepend an `instructions-update` embedded resource (`urn:pi:antigravity-acp:instructions-update/<uuid>`) containing a unified diff against the last delivered instructions (or a full replacement/cleared notice when no baseline is available or the diff is too large).
 
 ### Pi tool results
 
