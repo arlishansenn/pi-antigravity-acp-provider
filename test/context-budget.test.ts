@@ -1,9 +1,10 @@
 import type { AssistantMessage, Context, ToolResultMessage } from "@earendil-works/pi-ai";
 import { describe, expect, it } from "vitest";
 
-import { buildPromptParts, neutralizeSlashCommands } from "../src/stream/context.js";
+import { buildPromptParts, MAX_PROMPT_BYTES, neutralizeSlashCommands, promptTextBytes } from "../src/stream/context.js";
 import { usageFromPrompt } from "../src/stream/usage.js";
 
+const SINGLE_TURN_TEST_BUDGET = { maxPromptBytes: 32_000, maxReconstructionTurns: 1 };
 const LIMIT = 32_000;
 const IMAGE = { type: "image" as const, data: "aGVsbG8=", mimeType: "image/png" };
 function assistant(content: AssistantMessage["content"]): AssistantMessage {
@@ -28,9 +29,10 @@ function resourceText(block: unknown): string {
 
 describe("bounded context reconstruction", () => {
 	it("delivers the active request and images explicitly despite an oversized tool result", () => {
-		const { prompt } = buildPromptParts(toolContext("x".repeat(40_000) + "RESULT_TAIL"), true);
+		const { prompt, seedPrompts } = buildPromptParts(toolContext("x".repeat(40_000) + "RESULT_TAIL"), true, undefined, [], undefined, SINGLE_TURN_TEST_BUDGET);
+		expect(seedPrompts).toEqual([]);
+		expect(promptTextBytes(prompt)).toBeLessThanOrEqual(LIMIT);
 		const history = resourceText(prompt[0]);
-		expect(history.length).toBeLessThanOrEqual(LIMIT);
 		expect(history).toContain("[truncated older context]");
 		expect(history).toContain("[tool call read id=call-1]");
 		expect(history).toContain("## Tool result (read id=call-1) [truncated]");
@@ -43,18 +45,19 @@ describe("bounded context reconstruction", () => {
 	});
 
 	it("preserves Pi transcript instructions independently of the history budget", () => {
-		const context = toolContext("x".repeat(40_000));
+		const context = toolContext("x".repeat(200_000));
 		const instructions = "  PRESERVE_SPACES  " + "π".repeat(20_000);
 		context.messages.unshift({ role: "system", content: instructions, sections: { rule: "old", removed: "obsolete" }, timestamp: 0 });
 		context.messages.push({ role: "system", content: "ADDITIONAL_RULE", sections: { rule: "NEW_RULE", removed: null }, timestamp: 4 });
-		const text = resourceText(buildPromptParts(context, true).prompt[0]);
+		const { prompt, seedPrompts } = buildPromptParts(context, true, undefined, [], undefined, { maxReconstructionTurns: 1 });
+		expect(seedPrompts).toEqual([]);
+		expect(promptTextBytes(prompt)).toBeLessThanOrEqual(MAX_PROMPT_BYTES);
+		const text = resourceText(prompt[0]);
 		expect(text).toContain(instructions);
 		expect(text).toContain("ADDITIONAL_RULE");
 		expect(text).toContain("NEW_RULE");
 		expect(text).not.toContain("obsolete");
 		expect(text).not.toContain("Tool result (undefined");
-		const history = text.slice(text.indexOf("# Prior conversation"));
-		expect(history.length).toBeLessThanOrEqual(LIMIT);
 	});
 
 	it("never truncates the explicit current request", () => {
@@ -67,8 +70,9 @@ describe("bounded context reconstruction", () => {
 	it("keeps a small tool result whole even when call arguments are huge", () => {
 		const context = toolContext("RESULT_OK");
 		context.messages[1] = assistant([{ type: "toolCall", id: "call-1", name: "read", arguments: { text: "x".repeat(40_000) + "ARGS_TAIL" } }]);
-		const text = resourceText(buildPromptParts(context, true).prompt[0]);
-		expect(text.length).toBeLessThanOrEqual(LIMIT);
+		const { prompt } = buildPromptParts(context, true, undefined, [], undefined, SINGLE_TURN_TEST_BUDGET);
+		expect(promptTextBytes(prompt)).toBeLessThanOrEqual(LIMIT);
+		const text = resourceText(prompt[0]);
 		expect(text).toContain("[tool call read id=call-1] [truncated]");
 		expect(text).toContain("ARGS_TAIL");
 		expect(text).toContain("## Tool result (read id=call-1)\n```\nRESULT_OK\n```");
@@ -82,8 +86,9 @@ describe("bounded context reconstruction", () => {
 			{ type: "toolCall", id: "call-2", name: "write", arguments: {} },
 		]);
 		context.messages.push(result("x".repeat(40_000) + "SECOND_TAIL", "call-2", "write"));
-		const text = resourceText(buildPromptParts(context, true).prompt[0]);
-		expect(text.length).toBeLessThanOrEqual(LIMIT);
+		const { prompt } = buildPromptParts(context, true, undefined, [], undefined, SINGLE_TURN_TEST_BUDGET);
+		expect(promptTextBytes(prompt)).toBeLessThanOrEqual(LIMIT);
+		const text = resourceText(prompt[0]);
 		for (const label of ["[tool call read id=call-1]", "[tool call write id=call-2]", "## Tool result (read id=call-1)", "## Tool result (write id=call-2)"]) expect(text).toContain(label);
 		expect(text).not.toContain("OLD_CANARY");
 		expect(text).toContain("SECOND_TAIL");
@@ -91,7 +96,7 @@ describe("bounded context reconstruction", () => {
 
 	it("fails clearly rather than losing identities when active labels alone exceed the budget", () => {
 		const context = toolContext("SECRET_RESULT");
-		context.messages[1] = assistant([{ type: "toolCall", id: "call-1", name: "SECRET" + "n".repeat(LIMIT), arguments: {} }]);
+		context.messages[1] = assistant([{ type: "toolCall", id: "call-1", name: "SECRET" + "n".repeat(MAX_PROMPT_BYTES), arguments: {} }]);
 		expect(() => buildPromptParts(context, true)).toThrow("latest Pi tool turn does not fit");
 		try { buildPromptParts(context, true); } catch (error) {
 			expect((error as Error).message).not.toMatch(/SECRET/u);
@@ -116,8 +121,9 @@ describe("bounded context reconstruction", () => {
 		for (const name of ["read", "reads"]) {
 			const context = toolContext("😀".repeat(20_000) + "END");
 			context.messages[2] = result("😀".repeat(20_000) + "END", "call-1", name);
-			const text = resourceText(buildPromptParts(context, true).prompt[0]);
-			expect(text.length).toBeLessThanOrEqual(LIMIT);
+			const { prompt } = buildPromptParts(context, true, undefined, [], undefined, SINGLE_TURN_TEST_BUDGET);
+			expect(promptTextBytes(prompt)).toBeLessThanOrEqual(LIMIT);
+			const text = resourceText(prompt[0]);
 			expect(text).toContain("😀END");
 			expect(text).not.toMatch(/[\uD800-\uDFFF]/u);
 			expect(text.endsWith("\n```")).toBe(true);
@@ -132,9 +138,9 @@ describe("bounded context reconstruction", () => {
 
 	it("bounds warm external deltas and explicitly sends an unseen request", () => {
 		const context = toolContext("x".repeat(40_000) + "RESULT_TAIL");
-		const { prompt } = buildPromptParts(context, false, 0);
+		const { prompt } = buildPromptParts(context, false, 0, [], undefined, SINGLE_TURN_TEST_BUDGET);
+		expect(promptTextBytes(prompt)).toBeLessThanOrEqual(LIMIT);
 		const text = resourceText(prompt[0]);
-		expect(text.length).toBeLessThanOrEqual(LIMIT);
 		expect(text).toContain("# Context added outside the warm Antigravity session");
 		expect(text).toContain("[tool call read id=call-1]");
 		expect(text).not.toContain("ACTIVE_REQUEST");
@@ -178,13 +184,13 @@ describe("bounded context reconstruction", () => {
 			assistant([{ type: "toolCall", id: "call-1", name: "read", arguments: { path: "a.ts" } }]),
 			result(big("RESULT", 25_000)),
 		] };
-		const { prompt } = buildPromptParts(context, false, 1, [steer]);
+		const { prompt } = buildPromptParts(context, false, 1, [steer], undefined, SINGLE_TURN_TEST_BUDGET);
+		expect(promptTextBytes(prompt)).toBeLessThanOrEqual(LIMIT);
 		const held = resourceText(prompt[0]);
 		expect(held).toContain("# Pi messages received during the previous Antigravity turn");
 		expect(held).toContain("HELD_HEAD");
 		expect(held).toContain("HELD_TAIL");
 		const delta = resourceText(prompt[1]);
-		expect(delta.length).toBeLessThanOrEqual(LIMIT);
 		expect(delta).toContain("RESULT_TAIL");
 	});
 
@@ -307,3 +313,119 @@ describe("slash command neutralization", () => {
 		expect(buildPromptParts(context, false, 0).prompt).toEqual([{ type: "text", text: `${ZWSP}/logout` }]);
 	});
 });
+
+describe("chunked cold reconstruction", () => {
+	function makeLongContext(systemPrompt: string, turnSizes: number[], fillChar = "a", request = "FINAL_QUESTION"): Context {
+		const messages: Context["messages"] = [];
+		for (let index = 0; index < turnSizes.length; index++) {
+			const size = turnSizes[index]!;
+			messages.push({
+				role: "user",
+				content: `TURN_${index}_START ` + fillChar.repeat(size) + ` TURN_${index}_END`,
+				timestamp: index * 2 + 1,
+			});
+			messages.push(assistant([{ type: "text", text: `REPLY_${index}` }]));
+		}
+		messages.push({ role: "user", content: request, timestamp: turnSizes.length * 2 + 1 });
+		return { systemPrompt, messages };
+	}
+
+	it("keeps medium cold sessions in a single turn without truncation up to 180 KiB", () => {
+		const context = makeLongContext("S".repeat(90_000), [30_000, 30_000]);
+		const parts = buildPromptParts(context, true);
+		expect(parts.seedPrompts).toEqual([]);
+		expect(promptTextBytes(parts.prompt)).toBeLessThanOrEqual(MAX_PROMPT_BYTES);
+		const text = resourceText(parts.prompt[0]);
+		expect(text).toContain("TURN_0_START");
+		expect(text).toContain("TURN_1_END");
+		expect(text).not.toContain("[truncated older context]");
+	});
+
+	it("splits > 180 KiB history losslessly into seed + final turns while keeping every turn under 180 KiB", () => {
+		const context = makeLongContext("S".repeat(95_000), [70_000, 70_000, 70_000]);
+		const parts = buildPromptParts(context, true);
+		expect(parts.seedPrompts).toHaveLength(1);
+		expect(promptTextBytes(parts.seedPrompts[0]!)).toBeLessThanOrEqual(MAX_PROMPT_BYTES);
+		expect(promptTextBytes(parts.prompt)).toBeLessThanOrEqual(MAX_PROMPT_BYTES);
+
+		const seedText = resourceText(parts.seedPrompts[0]![0]);
+		const finalText = resourceText(parts.prompt[0]);
+		expect(seedText).toContain("# Pi session instructions");
+		expect(seedText).toContain("part 1 of 2");
+		expect(seedText).toContain("TURN_0_START");
+		expect(finalText).toContain("part 2 of 2");
+		expect(finalText).toContain("TURN_2_END");
+		expect(parts.seedPrompts[0]!.at(-1)).toMatchObject({ type: "text", text: expect.stringContaining("Reply with exactly: ACK") });
+		expect(parts.prompt.at(-1)).toEqual({ type: "text", text: "FINAL_QUESTION" });
+	});
+
+	it("enforces UTF-8 byte ceilings on multi-byte CJK text without exceeding 180 KiB", () => {
+		// Each CJK character is 3 UTF-8 bytes: 3 * 30_000 = 90 KB per turn -> 270 KB total.
+		const context = makeLongContext("规".repeat(10_000), [30_000, 30_000, 30_000], "中");
+		const parts = buildPromptParts(context, true);
+		expect(parts.seedPrompts).toHaveLength(1);
+		expect(promptTextBytes(parts.seedPrompts[0]!)).toBeLessThanOrEqual(MAX_PROMPT_BYTES);
+		expect(promptTextBytes(parts.prompt)).toBeLessThanOrEqual(MAX_PROMPT_BYTES);
+		const combined = resourceText(parts.seedPrompts[0]![0]) + "\n" + resourceText(parts.prompt[0]);
+		expect(combined).toContain("TURN_0_START");
+		expect(combined).toContain("TURN_2_END");
+	});
+
+	it("preserves the initial user goal anchor and newest turns when history exceeds the 2-turn ceiling", () => {
+		const context = makeLongContext("S".repeat(90_000), [2_000, 90_000, 90_000, 90_000, 90_000, 90_000]);
+		const parts = buildPromptParts(context, true);
+		expect(parts.seedPrompts).toHaveLength(1);
+		expect(promptTextBytes(parts.seedPrompts[0]!)).toBeLessThanOrEqual(MAX_PROMPT_BYTES);
+		expect(promptTextBytes(parts.prompt)).toBeLessThanOrEqual(MAX_PROMPT_BYTES);
+
+		const seedText = resourceText(parts.seedPrompts[0]![0]);
+		const finalText = resourceText(parts.prompt[0]);
+		expect(seedText).toContain("TURN_0_START");
+		expect(seedText).toContain("[truncated older context]");
+		expect(finalText).toContain("TURN_5_END");
+		expect(seedText + finalText).not.toContain("TURN_1_START");
+	});
+
+	it("scales up to 3 turns when configured and still uses minimal turns when 2 suffice", () => {
+		const threeTurnContext = makeLongContext("S".repeat(80_000), [65_000, 65_000, 65_000, 65_000, 65_000]);
+		const three = buildPromptParts(threeTurnContext, true, undefined, [], undefined, { maxReconstructionTurns: 3 });
+		expect(three.seedPrompts).toHaveLength(2);
+		for (const turn of [...three.seedPrompts, three.prompt]) {
+			expect(promptTextBytes(turn)).toBeLessThanOrEqual(MAX_PROMPT_BYTES);
+		}
+		const allText = [...three.seedPrompts.map((s) => resourceText(s[0])), resourceText(three.prompt[0])].join("\n");
+		expect(allText).toContain("TURN_0_START");
+		expect(allText).toContain("TURN_4_END");
+		expect(allText).not.toContain("[truncated older context]");
+
+		const twoTurnContext = makeLongContext("S".repeat(80_000), [80_000, 80_000]);
+		const two = buildPromptParts(twoTurnContext, true, undefined, [], undefined, { maxReconstructionTurns: 3 });
+		expect(two.seedPrompts).toHaveLength(1);
+	});
+
+	it("isolates instructions into a seed turn when instructions + request alone exceed 180 KiB", () => {
+		const context: Context = {
+			systemPrompt: "R".repeat(120_000),
+			messages: [{ role: "user", content: "Q".repeat(90_000), timestamp: 1 }],
+		};
+		const parts = buildPromptParts(context, true);
+		expect(parts.seedPrompts).toHaveLength(1);
+		expect(promptTextBytes(parts.seedPrompts[0]!)).toBeLessThanOrEqual(MAX_PROMPT_BYTES);
+		expect(promptTextBytes(parts.prompt)).toBeLessThanOrEqual(MAX_PROMPT_BYTES);
+		expect(resourceText(parts.seedPrompts[0]![0])).toContain("# Pi session instructions");
+		expect(parts.prompt.at(-1)).toEqual({ type: "text", text: "Q".repeat(90_000) });
+	});
+
+	it("keeps active tool results in the seed turn when a huge user request crowds out the final turn", () => {
+		const hugeRequest = "REQ_HEAD" + "q".repeat(182_000) + "REQ_TAIL";
+		const context = toolContext("ACTIVE_RESULT_BODY_" + "r".repeat(5_000));
+		context.systemPrompt = "RULES";
+		context.messages[0] = { role: "user", content: hugeRequest, timestamp: 1 };
+		const parts = buildPromptParts(context, true);
+		expect(parts.seedPrompts).toHaveLength(1);
+		expect(promptTextBytes(parts.seedPrompts[0]!)).toBeLessThanOrEqual(MAX_PROMPT_BYTES);
+		expect(resourceText(parts.seedPrompts[0]![0])).toContain("ACTIVE_RESULT_BODY_");
+		expect(parts.prompt.at(-1)).toEqual({ type: "text", text: hugeRequest });
+	});
+});
+

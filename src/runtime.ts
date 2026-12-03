@@ -33,6 +33,8 @@ import { parseUsageQuota, type AntigravityQuotaSnapshot } from "./acp/usage-quot
 import {
 	DEFAULT_BINDING_IDLE_MS,
 	DEFAULT_MAX_BINDINGS,
+	DEFAULT_MAX_RECONSTRUCTION_TURNS,
+	MAX_ALLOWED_RECONSTRUCTION_TURNS,
 	MANAGED_AUTH_MARKER,
 	PERMISSION_RESULT_KIND,
 	PERMISSION_TOOL_NAME,
@@ -94,6 +96,9 @@ interface Binding {
 	initialize: InitializeResponse;
 	session: AcpNewSessionResponse;
 	mode: PermissionMode;
+	expectedMode: PermissionMode;
+	seeding: boolean;
+	seedReplyText: string;
 	instructionsFingerprint: string | undefined;
 	instructionsText: string | undefined;
 	needsReconstruction: boolean;
@@ -147,6 +152,8 @@ export interface AntigravityRuntimeOptions {
 	maxBindings?: number;
 	idleMs?: number;
 	toolActivityMode?: ToolActivityMode;
+	maxReconstructionTurns?: number;
+	maxPromptBytes?: number;
 }
 
 export interface RuntimeSnapshot {
@@ -196,6 +203,8 @@ export class AntigravityRuntime {
 	private readonly sessionStore: AcpSessionStore | undefined;
 	private readonly maxBindings: number;
 	private readonly idleMs: number;
+	private readonly maxReconstructionTurns: number;
+	private readonly maxPromptBytes: number | undefined;
 	private readonly metrics = new RuntimeMetrics();
 	private permissionMode: PermissionMode;
 	private toolActivityMode: ToolActivityMode;
@@ -215,6 +224,11 @@ export class AntigravityRuntime {
 		this.sessionStore = sessionStore ?? (this.ensureAgent ? new AcpSessionStore() : undefined);
 		this.maxBindings = positiveInt(options?.maxBindings ?? process.env.PI_ANTIGRAVITY_MAX_BINDINGS, DEFAULT_MAX_BINDINGS, 1);
 		this.idleMs = positiveInt(options?.idleMs ?? process.env.PI_ANTIGRAVITY_BINDING_IDLE_MS, DEFAULT_BINDING_IDLE_MS, 1);
+		this.maxReconstructionTurns = Math.min(
+			MAX_ALLOWED_RECONSTRUCTION_TURNS,
+			positiveInt(options?.maxReconstructionTurns ?? process.env.PI_ANTIGRAVITY_MAX_RECONSTRUCTION_TURNS, DEFAULT_MAX_RECONSTRUCTION_TURNS, 1),
+		);
+		this.maxPromptBytes = options?.maxPromptBytes;
 	}
 
 	stream(model: AntigravityModel, context: Context, options: SimpleStreamOptions = {}): PiEventWriter {
@@ -450,7 +464,11 @@ export class AntigravityRuntime {
 				if (!binding.turnCompletion && supportsMode(binding.connection.getSessionState(binding.session.sessionId), mode)) {
 					try {
 						await binding.connection.setMode(binding.session.sessionId, mode);
-						if (this.confirmedMode(binding) === mode) { binding.mode = mode; return; }
+						if (this.confirmedMode(binding) === mode) {
+							binding.mode = mode;
+							binding.expectedMode = mode;
+							return;
+						}
 					} catch { /* Close below; the next turn must negotiate again. */ }
 				}
 				await this.invalidateBinding(binding);
@@ -687,6 +705,7 @@ export class AntigravityRuntime {
 
 			let completeTurn: (() => void) | undefined;
 			let onTurnAbort: (() => void) | undefined;
+			let dropUncommittedSeededBinding = false;
 			try {
 				await this.modeChanges;
 				this.assertSessionEpoch(key, epoch, sessionEpoch);
@@ -754,7 +773,10 @@ export class AntigravityRuntime {
 						? formatInstructionUpdate(binding.instructionsText, nextInstructions).text
 						: undefined;
 				const parts = adaptPromptToCapabilities(
-					buildPromptParts(context, fresh, unseenStart, heldBack, instructionUpdate),
+					buildPromptParts(context, fresh, unseenStart, heldBack, instructionUpdate, {
+						maxReconstructionTurns: this.maxReconstructionTurns,
+						...(this.maxPromptBytes !== undefined ? { maxPromptBytes: this.maxPromptBytes } : {}),
+					}),
 					binding.initialize,
 				);
 				await this.modeChanges;
@@ -784,6 +806,52 @@ export class AntigravityRuntime {
 					onTurnAbort = () => abortTurn(promptBinding);
 					options.signal.addEventListener("abort", onTurnAbort, { once: true });
 					if (options.signal.aborted) onTurnAbort();
+				}
+				if (parts.seedPrompts.length > 0) {
+					dropUncommittedSeededBinding = true;
+					const seedMode = selectSeedPermissionMode(binding);
+					binding.seeding = true;
+					try {
+						if (seedMode && seedMode !== binding.mode) {
+							binding.expectedMode = seedMode;
+							await binding.connection.setMode(binding.session.sessionId, seedMode, options.signal);
+						}
+						for (const seedPrompt of parts.seedPrompts) {
+							binding.seedReplyText = "";
+							const seedResponse = await binding.connection.prompt(
+								{ sessionId: binding.session.sessionId, prompt: seedPrompt },
+								options.signal,
+							);
+							if (binding.abortRequested || seedResponse.stopReason === "cancelled") throw abortError();
+							const seedUsage = usageFromPrompt(seedResponse, model);
+							this.metrics.record(seedResponse, seedUsage);
+							const seedQuota = seedUsage.totalTokens === 0 || seedResponse.stopReason === "refusal"
+								? quotaExhaustion(binding.seedReplyText)
+								: undefined;
+							if (seedQuota) {
+								throw new AntigravityAcpError("quota",
+									`Antigravity quota exceeded for ${binding.modelId}.${seedQuota.resetAt ? ` Resets at ${seedQuota.resetAt}.` : ""}`);
+							}
+						}
+						await this.modeChanges;
+						this.assertSessionEpoch(key, epoch, sessionEpoch);
+						if (binding.mode !== this.permissionMode) {
+							throw new AntigravityAcpError("protocol", "Permission mode changed before prompting; retry the turn");
+						}
+						if (seedMode && seedMode !== binding.mode) {
+							binding.expectedMode = binding.mode;
+							await binding.connection.setMode(binding.session.sessionId, binding.mode, options.signal);
+							if (this.confirmedMode(binding) !== this.permissionMode) {
+								throw new AntigravityAcpError("protocol", "Antigravity did not confirm the requested permission mode");
+							}
+						}
+					} finally {
+						binding.seeding = false;
+						binding.seedReplyText = "";
+						binding.expectedMode = binding.mode;
+					}
+					binding.contextUsed = undefined;
+					binding.inferences = 0;
 				}
 				const response = await binding.connection.prompt(
 					{ sessionId: binding.session.sessionId, prompt: parts.prompt },
@@ -843,8 +911,12 @@ export class AntigravityRuntime {
 					this.commitProgress(binding, (binding.writer ?? writer).message);
 				}
 				if (isAbort(error) || binding.abortRequested) abortTurn(binding);
-				// Evict closing connections before failing the stream can wake a retry.
-				if (isConnectionDead(binding.connection)) await this.dropBinding(key, binding);
+				// Never leave a half-seeded fresh ACP session alive for a future fresh prompt to double-seed.
+				if (dropUncommittedSeededBinding && binding.messageCount === 0) {
+					await this.dropBinding(key, binding, true);
+				} else if (isConnectionDead(binding.connection)) {
+					await this.dropBinding(key, binding);
+				}
 				binding.writer?.fail(error, isAbort(error));
 				throw error;
 			} finally {
@@ -853,6 +925,9 @@ export class AntigravityRuntime {
 				cancelPermission(binding);
 				cancelPiTools(binding, "Antigravity prompt ended before Pi returned the tool result");
 				completeTurn?.();
+				binding.seeding = false;
+				binding.seedReplyText = "";
+				binding.expectedMode = binding.mode;
 				binding.turnCompletion = undefined;
 				binding.abortRequested = false;
 				binding.writer = undefined;
@@ -1035,6 +1110,9 @@ export class AntigravityRuntime {
 				initialize,
 				session,
 				mode,
+				expectedMode: mode,
+				seeding: false,
+				seedReplyText: "",
 				instructionsFingerprint: restored && saved ? saved.instructionsFingerprint : undefined,
 				instructionsText: restored && resumeState ? resumeState.instructionsText : undefined,
 				needsReconstruction: false,
@@ -1123,9 +1201,14 @@ export class AntigravityRuntime {
 		invocation: PiToolInvocation,
 	): Promise<CallToolResult> {
 		const batchWriter = binding?.writer;
-		if (!binding || !batchWriter || batchWriter.finished || binding.permission || binding.abortRequested) {
+		if (!binding || binding.seeding || !batchWriter || batchWriter.finished || binding.permission || binding.abortRequested) {
 			return Promise.resolve({
-				content: [{ type: "text", text: "Pi cannot accept this tool call in the current turn" }],
+				content: [{
+					type: "text",
+					text: binding?.seeding
+						? "History restoration in progress; do not call tools. Reply with ACK."
+						: "Pi cannot accept this tool call in the current turn",
+				}],
 				isError: true,
 			});
 		}
@@ -1157,7 +1240,7 @@ export class AntigravityRuntime {
 		binding: Binding | undefined,
 		request: RequestPermissionRequest,
 	): Promise<RequestPermissionResponse> {
-		if (!binding?.writer || binding.writer.finished || binding.permission || binding.abortRequested || request.sessionId !== binding.session.sessionId) {
+		if (!binding || binding.seeding || !binding.writer || binding.writer.finished || binding.permission || binding.abortRequested || request.sessionId !== binding.session.sessionId) {
 			return Promise.resolve({ outcome: { outcome: "cancelled" } });
 		}
 		const id = crypto.randomUUID();
@@ -1185,10 +1268,19 @@ export class AntigravityRuntime {
 
 	private consumeUpdate(binding: Binding | undefined, notification: SessionNotification): void {
 		if (!binding || notification.sessionId !== binding.session.sessionId) return;
+		const expectedMode = binding.seeding ? binding.expectedMode : this.permissionMode;
 		if ((notification.update.sessionUpdate === "config_option_update" || notification.update.sessionUpdate === "current_mode_update") &&
-			this.confirmedMode(binding) !== this.permissionMode) {
+			this.confirmedMode(binding) !== expectedMode) {
 			binding.writer?.fail(new AntigravityAcpError("protocol", "Antigravity changed the permission mode unexpectedly; session closed"), false);
 			void this.invalidateBinding(binding).catch(() => undefined);
+			return;
+		}
+		if (binding.seeding) {
+			for (const activity of mapSessionUpdate(notification)) {
+				if (activity.type === "text" && binding.seedReplyText.length < 2_048) {
+					binding.seedReplyText += activity.delta.slice(0, 2_048 - binding.seedReplyText.length);
+				}
+			}
 			return;
 		}
 		if (!binding.writer) return;
@@ -1357,10 +1449,10 @@ async function authenticateForCredential(
 	await connection.authenticate({ methodId: method.id, _meta: { "api-key": apiKey } }, signal);
 }
 
-function adaptPromptToCapabilities(parts: PromptParts, initialize: InitializeResponse): PromptParts {
+function adaptBlocksToCapabilities(blocks: ContentBlock[], initialize: InitializeResponse): ContentBlock[] {
 	const capabilities = initialize.agentCapabilities?.promptCapabilities;
 	const output: ContentBlock[] = [];
-	for (const block of parts.prompt) {
+	for (const block of blocks) {
 		if (block.type === "image" && capabilities?.image !== true) {
 			throw new AntigravityAcpError("invalid_input", "This Antigravity ACP runtime did not advertise image input");
 		}
@@ -1371,7 +1463,15 @@ function adaptPromptToCapabilities(parts: PromptParts, initialize: InitializeRes
 		}
 		output.push(block);
 	}
-	return { ...parts, prompt: output };
+	return output;
+}
+
+function adaptPromptToCapabilities(parts: PromptParts, initialize: InitializeResponse): PromptParts {
+	return {
+		...parts,
+		seedPrompts: parts.seedPrompts.map((seed) => adaptBlocksToCapabilities(seed, initialize)),
+		prompt: adaptBlocksToCapabilities(parts.prompt, initialize),
+	};
 }
 
 function hasUsableLocalAuth(health: AntigravityAuthHealth): boolean {
@@ -1380,6 +1480,12 @@ function hasUsableLocalAuth(health: AntigravityAuthHealth): boolean {
 
 function supportsMode(session: SessionState, mode: PermissionMode): boolean {
 	return sessionModes(session)?.availableModes.some((candidate) => candidate.id === mode) === true;
+}
+
+function selectSeedPermissionMode(binding: Binding): PermissionMode | undefined {
+	if (binding.mode === "default") return undefined;
+	const state = binding.connection.getSessionState(binding.session.sessionId) ?? binding.session;
+	return supportsMode(state, "default") ? "default" : undefined;
 }
 
 function permissionView(permission: PendingPermission): PermissionView {

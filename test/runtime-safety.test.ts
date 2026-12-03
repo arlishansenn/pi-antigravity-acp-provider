@@ -11,10 +11,11 @@ import { Type } from "typebox";
 import { afterEach, describe, expect, it, onTestFinished, vi } from "vitest";
 import { AntigravityAcpConnection } from "../src/acp/connection.js";
 import { AcpSessionStore } from "../src/acp/session-store.js";
-import { AntigravityRuntime, PERMISSION_TOOL_NAME, PERMISSION_RESULT_KIND } from "../src/runtime.js";
+import { AntigravityRuntime, type AntigravityRuntimeOptions, PERMISSION_TOOL_NAME, PERMISSION_RESULT_KIND } from "../src/runtime.js";
 import type { PermissionMode } from "../src/config.js";
 import type { AntigravityQuotaSnapshot } from "../src/acp/usage-quota.js";
 import type { PiEventWriter } from "../src/stream/pi-events.js";
+import { MAX_PROMPT_BYTES, promptTextBytes } from "../src/stream/context.js";
 import { piToolFingerprint, PiMcpBridge } from "../src/mcp/bridge.js";
 
 const fakeAgent = fileURLToPath(new URL("./fixtures/fake-agent.mjs", import.meta.url));
@@ -31,7 +32,7 @@ function setup(
 	scenario?: string,
 	mode: PermissionMode = "yolo",
 	store?: AcpSessionStore,
-	runtimeOptions?: { maxBindings?: number; idleMs?: number },
+	runtimeOptions?: AntigravityRuntimeOptions,
 ) {
 	const root = fs.mkdtempSync(path.join(os.tmpdir(), "acp-runtime-safety-")); roots.push(root);
 	const log = path.join(root, "calls.jsonl"); fs.writeFileSync(log, "");
@@ -42,7 +43,7 @@ function setup(
 		connections.push(connection); return connection;
 	}, mode, store, runtimeOptions);
 	runtimes.push(runtime);
-	const entries = () => fs.readFileSync(log, "utf8").split("\n").filter(Boolean).map((line) => JSON.parse(line) as { method: string; prompt?: unknown; mode?: string });
+	const entries = () => fs.readFileSync(log, "utf8").split("\n").filter(Boolean).map((line) => JSON.parse(line) as { method: string; prompt?: unknown; mode?: string; modeId?: string; perm?: string; mcpOut?: string });
 	return { root, runtime, connections, entries };
 }
 async function drain(writer: PiEventWriter) { for await (const _event of writer.stream) void _event; return writer.message; }
@@ -880,7 +881,7 @@ describe("context handoff transport", () => {
 		expect(reconstruction).toContain("[tool call read id=external-call]");
 		expect(reconstruction).toContain("## Tool result (read id=external-call)");
 		expect(reconstruction).toContain("RESULT_TAIL");
-		expect(reconstruction.slice(reconstruction.indexOf("# Prior conversation")).length).toBeLessThanOrEqual(32_000);
+		expect(promptTextBytes(prompt as Parameters<typeof promptTextBytes>[0])).toBeLessThanOrEqual(MAX_PROMPT_BYTES);
 	});
 });
 
@@ -1355,3 +1356,111 @@ describe("closed connection eviction and retry recovery", () => {
 		]);
 	});
 });
+
+describe("chunked cold reconstruction runtime", () => {
+	function oversizedColdContext(request = "FINAL_ASK"): Context {
+		return {
+			systemPrompt: "R".repeat(90_000),
+			messages: [
+				user("EARLY_GOAL_ANCHOR " + "a".repeat(60_000), 1),
+				{
+					role: "assistant",
+					content: [{ type: "text", text: "NOTED_1" }],
+					api: model.api,
+					provider: "antigravity-acp",
+					model: model.id,
+					usage: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, totalTokens: 0, cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 } },
+					stopReason: "stop",
+					timestamp: 2,
+				},
+				user("MID_DECISION_ANCHOR " + "b".repeat(80_000), 3),
+				{
+					role: "assistant",
+					content: [{ type: "text", text: "NOTED_2" }],
+					api: model.api,
+					provider: "antigravity-acp",
+					model: model.id,
+					usage: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, totalTokens: 0, cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 } },
+					stopReason: "stop",
+					timestamp: 4,
+				},
+				user(request, 5),
+			],
+		};
+	}
+
+	it("runs archival seed turn in default mode, suppresses seed output, restores yolo mode, and stays warm afterward", async () => {
+		const root = fs.mkdtempSync(path.join(os.tmpdir(), "acp-seed-store-"));
+		roots.push(root);
+		const store = new AcpSessionStore(path.join(root, "sessions.json"));
+		const { runtime, entries, connections } = setup(undefined, "yolo", store);
+
+		const context = oversizedColdContext("FINAL_ASK");
+		const first = await drain(runtime.stream(model, context, { sessionId: "chunked-warm", apiKey: "test-key" }));
+		expect(first.stopReason).toBe("stop");
+		const replyText = first.content.filter((b) => b.type === "text").map((b) => b.text).join("");
+		const thinkingText = first.content.filter((b) => b.type === "thinking").map((b) => b.thinking).join("");
+		expect(replyText).toBe("Hello");
+		expect(replyText).not.toContain("SEED_ACK_MUST_NOT_LEAK");
+		expect(thinkingText).not.toContain("SEED_THOUGHT_MUST_NOT_LEAK");
+		expect(first.usage.totalTokens).not.toBe(99999);
+
+		const logged = entries();
+		const prompts = logged.filter((entry) => entry.method === "session/prompt");
+		expect(prompts).toHaveLength(2);
+		expect(prompts[0]?.mode).toBe("default");
+		expect(prompts[1]?.mode).toBe("yolo");
+		const modeChanges = logged.filter((entry) => entry.method === "session/set_mode").map((entry) => entry.modeId);
+		expect(modeChanges).toEqual(["yolo", "default", "yolo"]);
+		expect(store.get("chunked-warm")?.messageCount).toBe(5);
+
+		// Follow-up turn must reuse the warm session without re-seeding.
+		const second = await drain(runtime.stream(model, {
+			...context,
+			messages: [...context.messages, first, user("FOLLOW_UP", 6)],
+		}, { sessionId: "chunked-warm", apiKey: "test-key" }));
+		expect(second.stopReason).toBe("stop");
+		expect(connections).toHaveLength(1);
+		const promptsAfter = entries().filter((entry) => entry.method === "session/prompt");
+		expect(promptsAfter).toHaveLength(3);
+	});
+
+	it("blocks bridged Pi tool calls and cancels native permission requests during archival seed turns", async () => {
+		const { runtime, entries } = setup("seed-tries-tools", "yolo");
+		const context = { ...oversizedColdContext("AFTER_SEED"), tools };
+		const response = await drain(runtime.stream(model, context, { sessionId: "seed-lock", apiKey: "test-key" }));
+		expect(response.stopReason).toBe("stop");
+		expect(response.content.some((block) => block.type === "toolCall")).toBe(false);
+		const probe = entries().find((entry) => entry.method === "seed/side-effect-probe");
+		expect(probe?.perm).toBe("cancelled");
+		expect(probe?.mcpOut).toContain("History restoration in progress");
+	});
+
+	it.each(["seed-fails-once", "seed-final-fails-once"])("drops a half-seeded binding atomically when %s occurs", async (scenario) => {
+		const root = fs.mkdtempSync(path.join(os.tmpdir(), "acp-seed-rollback-"));
+		roots.push(root);
+		const store = new AcpSessionStore(path.join(root, "sessions.json"));
+		const { runtime, connections } = setup(scenario, "yolo", store);
+
+		const context = oversizedColdContext("RETRY_ME");
+		const failed = await drain(runtime.stream(model, context, { sessionId: `rollback-${scenario}`, apiKey: "test-key" }));
+		expect(failed.stopReason).toBe("error");
+		expect(connections).toHaveLength(1);
+		expect(store.get(`rollback-${scenario}`)).toBeUndefined();
+
+		const retried = await drain(runtime.stream(model, context, { sessionId: `rollback-${scenario}`, apiKey: "test-key" }));
+		expect(retried.stopReason).toBe("stop");
+		expect(connections).toHaveLength(2);
+		expect(store.get(`rollback-${scenario}`)?.messageCount).toBe(5);
+	});
+
+	it("fails with quota error and drops the binding when quota is exhausted during a seed turn", async () => {
+		const { runtime, entries } = setup("seed-quota-exhausted", "yolo");
+		const response = await drain(runtime.stream(model, oversizedColdContext("QUOTA_CHECK"), { sessionId: "seed-quota", apiKey: "test-key" }));
+		expect(response.stopReason).toBe("error");
+		expect(response.errorMessage).toContain("quota exceeded");
+		const prompts = entries().filter((entry) => entry.method === "session/prompt");
+		expect(prompts).toHaveLength(1);
+	});
+});
+
