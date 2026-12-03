@@ -51,6 +51,7 @@ import {
 import type { PermissionMode, ToolActivityMode } from "./config.js";
 import { resolveAcpModelId } from "./models.js";
 import { type PromptParts, buildPromptParts, currentSystemInstructions, renderHistoryMessage } from "./stream/context.js";
+import { formatInstructionUpdate } from "./stream/instructions-diff.js";
 import { PiEventWriter } from "./stream/pi-events.js";
 import { usageFromPrompt } from "./stream/usage.js";
 import { RuntimeMetrics } from "./status.js";
@@ -75,6 +76,17 @@ interface PendingPiTool {
 	resolve: (result: CallToolResult) => void;
 }
 
+interface ResumeState {
+	acpSessionId: string;
+	cwd: string;
+	messageCount: number;
+	historyFingerprint: string;
+	instructionsFingerprint?: string | undefined;
+	instructionsText?: string | undefined;
+	expectedAssistantFingerprint?: string | undefined;
+	heldBack?: string[] | undefined;
+}
+
 interface Binding {
 	key: string;
 	cwd: string;
@@ -83,6 +95,7 @@ interface Binding {
 	session: AcpNewSessionResponse;
 	mode: PermissionMode;
 	instructionsFingerprint: string | undefined;
+	instructionsText: string | undefined;
 	needsReconstruction: boolean;
 	modelId: string;
 	messageCount: number;
@@ -91,6 +104,8 @@ interface Binding {
 	heldBack: string[];
 	deliveredCount: number;
 	deliveredFingerprint: string;
+	deliveredInstructionsFingerprint: string | undefined;
+	deliveredInstructionsText: string | undefined;
 	deliveredHeldBack: string[];
 	writer: PiEventWriter | undefined;
 	permission: PendingPermission | undefined;
@@ -204,8 +219,8 @@ export class AntigravityRuntime {
 
 	stream(model: AntigravityModel, context: Context, options: SimpleStreamOptions = {}): PiEventWriter {
 		const writer = new PiEventWriter(model);
-		// ACP has no mid-conversation system-message API. Replay Pi's prompt/tool
-		// deltas into a checkpoint; its fingerprint invalidates stale warm sessions.
+		// ACP has no mid-conversation system-message API. Collapse Pi's prompt/tool
+		// deltas to resolve active instructions and tools without invalidating warm history.
 		try {
 			const transcript = collapseSystemMessages(normalizeContext(context));
 			const resolvedContext: Context = {
@@ -563,9 +578,11 @@ export class AntigravityRuntime {
 			let binding = await this.getBinding(key, model, acpModelId, options.apiKey, writer, tools, options.signal);
 			await this.modeChanges;
 			this.assertSessionEpoch(key, epoch, sessionEpoch);
-			// Check before continuation early returns as well as before fresh prompts.
+			// Check before continuation early returns; tool changes between completed turns
+			// are handled inside the per-key queue so the warm session can be resumed.
+			const toolsChanged = binding.toolFingerprint !== piToolFingerprint(tools);
 			if (binding.mode !== this.permissionMode || this.confirmedMode(binding) !== this.permissionMode ||
-				binding.toolFingerprint !== piToolFingerprint(tools)) {
+				(toolsChanged && binding.turnCompletion !== undefined)) {
 				await this.invalidateBinding(binding);
 				this.assertSessionEpoch(key, epoch, sessionEpoch);
 				binding = await this.getBinding(key, model, acpModelId, options.apiKey, writer, tools, options.signal);
@@ -598,14 +615,14 @@ export class AntigravityRuntime {
 				} else {
 					binding.writer = writer;
 					this.touchBinding(binding);
-					this.noteContinuationInstructions(binding, context);
 					const delivered = new Set<Context["messages"][number]>();
 					for (const { message } of results) delivered.add(message as ToolResultMessage);
 					if (permissionMatch) delivered.add(permissionMatch.message);
+					const conversation = conversationMessages(context.messages);
 					const boundary = binding.deliveredCount;
 					const prefixValid =
-						context.messages.length >= boundary &&
-						messagesFingerprint(context.messages.slice(0, boundary)) === binding.deliveredFingerprint;
+						conversation.length >= boundary &&
+						messagesFingerprint(conversation.slice(0, boundary)) === binding.deliveredFingerprint;
 					const undelivered: Context["messages"] = [];
 					let carrier: (typeof results)[number] | undefined;
 					if (!prefixValid) {
@@ -614,7 +631,7 @@ export class AntigravityRuntime {
 						const seen = new Set<string>();
 						for (const message of [
 							...heldBackMessages(context, binding.deliveredHeldBack),
-							...undeliveredSince(context, boundary, delivered),
+							...undeliveredSince(conversation, boundary, delivered),
 						]) {
 							const fingerprint = messageFingerprint(message);
 							if (seen.has(fingerprint)) continue;
@@ -627,8 +644,8 @@ export class AntigravityRuntime {
 							: undefined;
 						binding.deliveredHeldBack = carrier ? [] : undelivered.map(messageFingerprint);
 					}
-					binding.deliveredCount = context.messages.length;
-					binding.deliveredFingerprint = messagesFingerprint(context.messages);
+					binding.deliveredCount = conversation.length;
+					binding.deliveredFingerprint = messagesFingerprint(conversation);
 					this.commitProgress(binding);
 					for (const { pending, message } of results) {
 						binding.pendingTools.delete(pending.invocation.id);
@@ -675,17 +692,33 @@ export class AntigravityRuntime {
 				this.assertSessionEpoch(key, epoch, sessionEpoch);
 				// A queued caller may hold an obsolete binding after shutdown/mode changes.
 				binding = await this.getBinding(key, model, acpModelId, options.apiKey, writer, tools, options.signal);
-				if (
-					binding.needsReconstruction || binding.mode !== this.permissionMode ||
+				const conversation = conversationMessages(context.messages);
+				const needsReset =
+					binding.needsReconstruction ||
+					binding.mode !== this.permissionMode ||
 					this.confirmedMode(binding) !== this.permissionMode ||
-					binding.toolFingerprint !== piToolFingerprint(tools) ||
-					context.messages.length < binding.messageCount ||
-					messagesFingerprint(context.messages.slice(0, binding.messageCount)) !==
-						binding.historyFingerprint
-				) {
+					conversation.length < binding.messageCount ||
+					messagesFingerprint(conversation.slice(0, binding.messageCount)) !== binding.historyFingerprint;
+				if (needsReset) {
 					await this.dropBinding(key, binding, true);
 					this.assertSessionEpoch(key, epoch, sessionEpoch);
 					binding = await this.getBinding(key, model, acpModelId, options.apiKey, writer, tools, options.signal);
+				} else if (binding.toolFingerprint !== piToolFingerprint(tools)) {
+					// MCP server bindings are established at session open/resume time.
+					// Reattach the existing ACP session with the updated PiMcpBridge; fall back to newSession if unsupported.
+					const resumeState: ResumeState | undefined = binding.messageCount > 0 ? {
+						acpSessionId: binding.session.sessionId,
+						cwd: binding.cwd,
+						messageCount: binding.messageCount,
+						historyFingerprint: binding.historyFingerprint,
+						instructionsFingerprint: binding.instructionsFingerprint,
+						instructionsText: binding.instructionsText,
+						expectedAssistantFingerprint: binding.expectedAssistantFingerprint,
+						heldBack: binding.heldBack,
+					} : undefined;
+					await this.dropBinding(key, binding, false);
+					this.assertSessionEpoch(key, epoch, sessionEpoch);
+					binding = await this.getBinding(key, model, acpModelId, options.apiKey, writer, tools, options.signal, resumeState);
 				}
 				binding.writer = writer;
 				if (binding.modelId !== acpModelId) {
@@ -701,18 +734,27 @@ export class AntigravityRuntime {
 				}
 
 				const fresh = binding.messageCount === 0;
-				let unseenStart = binding.messageCount;
-				const expected = context.messages[unseenStart];
+				let unseenConversation = binding.messageCount;
+				const expected = conversation[unseenConversation];
 				if (
 					!fresh &&
 					expected?.role === "assistant" &&
 					binding.expectedAssistantFingerprint === messageFingerprint(expected)
 				) {
-					unseenStart += 1;
+					unseenConversation += 1;
 				}
+				const unseenStart = fresh ? undefined : contextIndexAfterNonSystem(context.messages, unseenConversation);
 				const heldBack = fresh ? [] : heldBackMessages(context, binding.heldBack);
+				const nextInstructions = currentSystemInstructions(context);
+				const nextInstructionsFingerprint = hashText(nextInstructions);
+				const instructionUpdate =
+					!fresh &&
+					binding.instructionsFingerprint !== nextInstructionsFingerprint &&
+					!(binding.instructionsFingerprint === undefined && nextInstructions === "")
+						? formatInstructionUpdate(binding.instructionsText, nextInstructions).text
+						: undefined;
 				const parts = adaptPromptToCapabilities(
-					buildPromptParts(context, fresh, unseenStart, heldBack),
+					buildPromptParts(context, fresh, unseenStart, heldBack, instructionUpdate),
 					binding.initialize,
 				);
 				await this.modeChanges;
@@ -725,10 +767,11 @@ export class AntigravityRuntime {
 					await this.dropBinding(key, binding, false);
 					throw new AntigravityAcpError("process_exit", "Antigravity ACP connection closed before prompting");
 				}
-				binding.instructionsFingerprint = instructionFingerprint(context);
 				binding.needsReconstruction = false;
-				binding.deliveredCount = context.messages.length;
-				binding.deliveredFingerprint = messagesFingerprint(context.messages);
+				binding.deliveredCount = conversation.length;
+				binding.deliveredFingerprint = messagesFingerprint(conversation);
+				binding.deliveredInstructionsFingerprint = nextInstructionsFingerprint;
+				binding.deliveredInstructionsText = nextInstructions;
 				binding.deliveredHeldBack = [];
 				binding.contextUsed = undefined;
 				binding.inferences = 0;
@@ -776,8 +819,12 @@ export class AntigravityRuntime {
 					};
 				} else activeWriter.message.usage = usage;
 				activeWriter.message.rawStopReason = response.stopReason;
-				binding.messageCount = binding.deliveredCount || parts.messageCount;
+				binding.messageCount = binding.deliveredCount;
 				binding.historyFingerprint = binding.deliveredFingerprint;
+				if (binding.deliveredInstructionsFingerprint !== undefined) {
+					binding.instructionsFingerprint = binding.deliveredInstructionsFingerprint;
+					binding.instructionsText = binding.deliveredInstructionsText;
+				}
 				binding.expectedAssistantFingerprint = messageFingerprint(activeWriter.message);
 				binding.heldBack = binding.deliveredHeldBack;
 				this.persistBinding(binding);
@@ -809,6 +856,8 @@ export class AntigravityRuntime {
 				binding.turnCompletion = undefined;
 				binding.abortRequested = false;
 				binding.writer = undefined;
+				binding.deliveredInstructionsFingerprint = undefined;
+				binding.deliveredInstructionsText = undefined;
 				this.touchBinding(binding);
 				release();
 				if (this.queues.get(key) === queue) this.queues.delete(key);
@@ -871,6 +920,7 @@ export class AntigravityRuntime {
 		writer: PiEventWriter,
 		tools: Context["tools"],
 		signal?: AbortSignal,
+		resumeState?: ResumeState,
 	): Promise<Binding> {
 		for (;;) {
 			this.assertActive();
@@ -887,7 +937,7 @@ export class AntigravityRuntime {
 		created = (async () => {
 			await this.evictForCapacity();
 			this.assertActive();
-			return this.createBinding(key, model, acpModelId, apiKey, writer, tools ?? [], created, signal);
+			return this.createBinding(key, model, acpModelId, apiKey, writer, tools ?? [], created, signal, resumeState);
 		})().catch((error) => {
 			if (this.bindings.get(key) === created) this.bindings.delete(key);
 			throw error;
@@ -905,6 +955,7 @@ export class AntigravityRuntime {
 		tools: NonNullable<Context["tools"]>,
 		entryPromise: Promise<Binding>,
 		signal?: AbortSignal,
+		resumeState?: ResumeState,
 	): Promise<Binding> {
 		const cwd = process.cwd();
 		let binding: Binding | undefined;
@@ -936,7 +987,7 @@ export class AntigravityRuntime {
 			}
 			const mcpServers = mcpServer ? [mcpServer] : [];
 			const piSessionId = key.startsWith("sid:") ? key.slice(4) : undefined;
-			const saved = piSessionId ? this.sessionStore?.get(piSessionId) : undefined;
+			const saved = resumeState ?? (piSessionId ? this.sessionStore?.get(piSessionId) : undefined);
 			let session: AcpNewSessionResponse | undefined;
 			let restored = false;
 			if (saved?.cwd === cwd) {
@@ -955,8 +1006,11 @@ export class AntigravityRuntime {
 						session = { sessionId: saved.acpSessionId, ...loaded };
 						restored = true;
 					} catch {
-						this.sessionStore?.remove(saved.piSessionId);
+						// Fall back to a fresh session below.
 					}
+				}
+				if (!session && piSessionId) {
+					this.sessionStore?.remove(piSessionId);
 				}
 			}
 			session ??= await connection.newSession(cwd, signal, mcpServers);
@@ -981,7 +1035,8 @@ export class AntigravityRuntime {
 				initialize,
 				session,
 				mode,
-				instructionsFingerprint: undefined,
+				instructionsFingerprint: restored && saved ? saved.instructionsFingerprint : undefined,
+				instructionsText: restored && resumeState ? resumeState.instructionsText : undefined,
 				needsReconstruction: false,
 				modelId: acpModelId,
 				messageCount: restored && saved ? saved.messageCount : 0,
@@ -990,6 +1045,8 @@ export class AntigravityRuntime {
 				heldBack: restored && saved ? saved.heldBack ?? [] : [],
 				deliveredCount: 0,
 				deliveredFingerprint: messagesFingerprint([]),
+				deliveredInstructionsFingerprint: undefined,
+				deliveredInstructionsText: undefined,
 				deliveredHeldBack: [],
 				writer,
 				permission: undefined,
@@ -1031,6 +1088,10 @@ export class AntigravityRuntime {
 		if (binding.deliveredCount <= 0) return;
 		binding.messageCount = binding.deliveredCount;
 		binding.historyFingerprint = binding.deliveredFingerprint;
+		if (binding.deliveredInstructionsFingerprint !== undefined) {
+			binding.instructionsFingerprint = binding.deliveredInstructionsFingerprint;
+			binding.instructionsText = binding.deliveredInstructionsText;
+		}
 		binding.expectedAssistantFingerprint = assistantMessage ? messageFingerprint(assistantMessage) : undefined;
 		binding.heldBack = binding.deliveredHeldBack;
 		this.persistBinding(binding);
@@ -1046,6 +1107,9 @@ export class AntigravityRuntime {
 			cwd: binding.cwd,
 			messageCount: binding.messageCount,
 			historyFingerprint: binding.historyFingerprint,
+			...(binding.instructionsFingerprint !== undefined
+				? { instructionsFingerprint: binding.instructionsFingerprint }
+				: {}),
 			...(binding.expectedAssistantFingerprint
 				? { expectedAssistantFingerprint: binding.expectedAssistantFingerprint }
 				: {}),
@@ -1222,15 +1286,6 @@ export class AntigravityRuntime {
 
 	private confirmedMode(binding: Binding): string | undefined {
 		return sessionModes(binding.connection.getSessionState(binding.session.sessionId))?.currentModeId;
-	}
-
-	private noteContinuationInstructions(binding: Binding, context: Context): void {
-		if (binding.instructionsFingerprint !== instructionFingerprint(context)) {
-			// ACP has no system-update RPC. Finish this immutable prompt, then rebuild;
-			// do not persist a fingerprint claiming the new instructions reached ACP.
-			binding.needsReconstruction = true;
-			if (binding.piSessionId) this.sessionStore?.remove(binding.piSessionId);
-		}
 	}
 
 	private async invalidateBinding(binding: Binding): Promise<void> {
@@ -1474,12 +1529,27 @@ function heldBackMessages(context: Context, fingerprints: readonly string[]): Co
 	return matched;
 }
 
+function conversationMessages(messages: Context["messages"]): Context["messages"] {
+	return messages.filter((message) => message.role !== "system");
+}
+
+function contextIndexAfterNonSystem(messages: Context["messages"], count: number): number {
+	if (count <= 0) return 0;
+	let seen = 0;
+	for (let index = 0; index < messages.length; index++) {
+		if (messages[index]?.role === "system") continue;
+		seen += 1;
+		if (seen === count) return index + 1;
+	}
+	return messages.length;
+}
+
 function undeliveredSince(
-	context: Context,
+	messages: Context["messages"],
 	boundary: number,
 	delivered: Set<Context["messages"][number]>,
 ): Context["messages"] {
-	return context.messages
+	return messages
 		.slice(boundary)
 		.filter((message) => message.role !== "system" && message.role !== "assistant" && !delivered.has(message));
 }
@@ -1514,8 +1584,8 @@ function cancelPermission(binding: Binding): void {
 	binding.permission = undefined;
 }
 
-function instructionFingerprint(context: Context): string {
-	return createHash("sha256").update(currentSystemInstructions(context)).digest("hex");
+function hashText(text: string): string {
+	return createHash("sha256").update(text).digest("hex");
 }
 
 function abortTurn(binding: Binding): void {

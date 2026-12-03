@@ -27,6 +27,7 @@ let resumeAfterPermission;
 // Set while a bridge call and a permission request from the same inference are both outstanding.
 let resolveMixedPermission;
 const permissionAnswers = new Map();
+let failedOnce = false;
 
 for await (const line of rl) {
 	if (!line.trim()) continue;
@@ -48,7 +49,14 @@ for await (const line of rl) {
 	}
 	const { id, method, params } = message;
 	if (process.env.FAKE_AGENT_LOG_FILE && method) fs.appendFileSync(process.env.FAKE_AGENT_LOG_FILE,
-		JSON.stringify({ method, ...(method === "initialize" ? { params } : {}), ...(method === "session/prompt" ? { prompt: params.prompt, mode } : {}), ...(method === "session/set_mode" ? { modeId: params.modeId } : {}) }) + "\n");
+		JSON.stringify({
+			method,
+			...(method === "initialize" ? { params } : {}),
+			...(method === "session/new" || method === "session/resume" || method === "session/load"
+				? { sessionId: params.sessionId, mcpCount: params.mcpServers?.length ?? 0 } : {}),
+			...(method === "session/prompt" ? { sessionId: params.sessionId, prompt: params.prompt, mode } : {}),
+			...(method === "session/set_mode" ? { modeId: params.modeId } : {}),
+		}) + "\n");
 	if (method === undefined && permissionAnswers.has(id)) {
 		permissionAnswers.get(id)(message.result?.outcome?.outcome ?? "cancelled");
 		permissionAnswers.delete(id);
@@ -184,6 +192,14 @@ for await (const line of rl) {
 			},
 		});
 	} else if (method === "session/resume" || method === "session/load") {
+		if (
+			(scenario === "resume-fails" && method === "session/resume") ||
+			scenario === "resume-and-load-fail"
+		) {
+			send({ jsonrpc: "2.0", id, error: { code: -32601, message: `${method} not supported` } });
+			continue;
+		}
+		mcpServer = params.mcpServers?.find((server) => server.type === "http");
 		send({
 			jsonrpc: "2.0",
 			id,
@@ -339,11 +355,17 @@ for await (const line of rl) {
 			}).catch(() => undefined);
 			continue;
 		}
+		if (text.includes("fail-once") && !failedOnce) {
+			failedOnce = true;
+			send({ jsonrpc: "2.0", id, error: { code: -32603, message: "Transient internal error" } });
+			continue;
+		}
 		if (!continuing && text.includes("bridge") && mcpServer) {
 			bridgePromptId = id;
 			finishBeforePiResult(id);
 			const reportUsage = text.includes("usage");
 			if (reportUsage) { usageUpdate(0); usageUpdate(1000); }
+			const toolName = /bridge tool (\S+)/u.exec(text)?.[1] ?? "pi_echo";
 			const invocation = text.includes("parallel")
 				? Promise.all([
 						text.includes("reversed")
@@ -361,7 +383,7 @@ for await (const line of rl) {
 						notify({ sessionUpdate: "agent_message_chunk", content: { type: "text", text: "MCP timed out" } });
 						send({ jsonrpc: "2.0", id, result: { stopReason: "end_turn" } });
 					}, 250);
-				});
+				}, toolName);
 			void invocation.then(async (result) => {
 				if (text.includes("bridge delayed")) await new Promise((resolve) => setTimeout(resolve, 500));
 				if (bridgePromptId !== id) return;
@@ -607,14 +629,14 @@ function sessionConfigOptions() {
 	];
 }
 
-async function invokeMcpTool(server, text, onConnected) {
+async function invokeMcpTool(server, text, onConnected, toolName = "pi_echo") {
 	const headers = Object.fromEntries(server.headers.map((header) => [header.name, header.value]));
 	const client = new Client({ name: "fake-gemini", version: "1" }, { capabilities: {} });
 	const transport = new StreamableHTTPClientTransport(new URL(server.url), { requestInit: { headers } });
 	try {
 		await client.connect(transport);
 		onConnected?.();
-		const result = await client.callTool({ name: "pi_echo", arguments: { text } });
+		const result = await client.callTool({ name: toolName, arguments: { text } });
 		return result.content.filter((block) => block.type === "text").map((block) => block.text).join("\n");
 	} finally {
 		await client.close();

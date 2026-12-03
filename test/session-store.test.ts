@@ -30,9 +30,13 @@ describe("AcpSessionStore", () => {
 			cwd: "/tmp/project",
 			messageCount: 2,
 			historyFingerprint: "abc",
+			instructionsFingerprint: "inst-1",
 			lastActive: Date.now(),
 		});
-		expect(new AcpSessionStore(file).get("pi-1")?.acpSessionId).toBe("acp-1");
+		expect(new AcpSessionStore(file).get("pi-1")).toMatchObject({
+			acpSessionId: "acp-1",
+			instructionsFingerprint: "inst-1",
+		});
 		store.save({ ...store.get("pi-1")!, acpSessionId: "acp-2", lastActive: Date.now() });
 		expect(store.get("pi-1")?.acpSessionId).toBe("acp-2");
 		store.remove("pi-1");
@@ -43,8 +47,21 @@ describe("AcpSessionStore", () => {
 		const root = fs.mkdtempSync(path.join(os.tmpdir(), "antigravity-sessions-"));
 		roots.push(root);
 		const file = path.join(root, "sessions.json");
-		fs.writeFileSync(file, '[{"piSessionId":"bad"}]');
+		fs.writeFileSync(file, JSON.stringify([
+			{ piSessionId: "bad" },
+			{
+				piSessionId: "bad-inst",
+				acpSessionId: "acp-1",
+				acpModelId: "auto",
+				cwd: "/tmp/project",
+				messageCount: 1,
+				historyFingerprint: "abc",
+				instructionsFingerprint: 123,
+				lastActive: Date.now(),
+			},
+		]));
 		expect(new AcpSessionStore(file).get("bad")).toBeUndefined();
+		expect(new AcpSessionStore(file).get("bad-inst")).toBeUndefined();
 	});
 
 	it("uses default session store path when PI_CODING_AGENT_DIR is unset", () => {

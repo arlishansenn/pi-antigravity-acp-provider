@@ -214,6 +214,39 @@ describe("bounded context reconstruction", () => {
 		expect(resourceText(prompt[2]).startsWith("\n\n---\n\n# Context added outside the warm Antigravity session")).toBe(true);
 		expect(resourceText(prompt[2])).not.toContain("[image omitted]");
 	});
+
+	it("prepends warm instructionUpdate resource and separates it from user request and continuation sections", () => {
+		const simple: Context = { messages: [
+			{ role: "user", content: "FIRST", timestamp: 1 },
+			{ role: "user", content: "SECOND", timestamp: 2 },
+		] };
+		const direct = buildPromptParts(simple, false, 1, [], "# Updated Pi session instructions\n\nNEW_DIRECTIVE");
+		expect(direct.prompt[0]).toMatchObject({
+			type: "resource",
+			resource: {
+				uri: expect.stringMatching(/^urn:pi:antigravity-acp:instructions-update\//u),
+				text: "# Updated Pi session instructions\n\nNEW_DIRECTIVE",
+			},
+		});
+		expect(direct.prompt[1]).toEqual({ type: "text", text: "\n\n---\n\n# Current Pi user request" });
+		expect(direct.prompt[2]).toEqual({ type: "text", text: "SECOND" });
+
+		const steer: Context["messages"][number] = { role: "user", content: "HELD_MSG", timestamp: 1 };
+		const withContinuation: Context = { messages: [
+			steer,
+			{ role: "user", content: "ACTIVE_REQUEST", timestamp: 2 },
+			assistant([{ type: "toolCall", id: "call-1", name: "read", arguments: {} }]),
+			result("NEW_RESULT"),
+		] };
+		const cont = buildPromptParts(withContinuation, false, 3, [steer], "# Updated Pi session instructions (diff)\n\n+NEW_LINE");
+		expect(resourceText(cont.prompt[0])).toContain("# Updated Pi session instructions (diff)");
+		expect(resourceText(cont.prompt[1]).startsWith("\n\n---\n\n# Pi messages received during the previous Antigravity turn")).toBe(true);
+		expect(resourceText(cont.prompt[2]).startsWith("\n\n---\n\n# Context added outside the warm Antigravity session")).toBe(true);
+		expect(cont.prompt[3]).toEqual({
+			type: "text",
+			text: expect.stringMatching(/^\n\n---\n\nContinue the current Pi user request already given in this session/u),
+		});
+	});
 });
 
 describe("slash command neutralization", () => {
