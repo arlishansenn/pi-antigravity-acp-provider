@@ -12,7 +12,7 @@ interface DiffOp {
 
 const MAX_DIFF_EDITS = 400;
 const CONTEXT_LINES = 2;
-const MAX_DELTA_RATIO = 0.75;
+const MAX_DELTA_RATIO = 0.5;
 
 export function formatInstructionUpdate(
 	previous: string | undefined,
