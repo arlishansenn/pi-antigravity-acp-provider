@@ -12,4 +12,4 @@ export const QUOTA_REQUEST_CHANNEL = "antigravity-acp:quota:request";
 export const DEFAULT_MAX_BINDINGS = 4;
 export const DEFAULT_BINDING_IDLE_MS = 5 * 60_000;
 export const DEFAULT_MAX_RECONSTRUCTION_TURNS = 2;
-export const MAX_ALLOWED_RECONSTRUCTION_TURNS = 4;
+export const MAX_ALLOWED_RECONSTRUCTION_TURNS = 2;

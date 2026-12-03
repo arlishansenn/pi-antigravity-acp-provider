@@ -238,6 +238,15 @@ for await (const line of rl) {
 		mode = params.modeId;
 		send({ jsonrpc: "2.0", id, result: {} });
 	} else if (method === "session/prompt") {
+		const decodedBytes = params.prompt.reduce((sum, block) => {
+			if (block.type === "text") return sum + Buffer.byteLength(block.text, "utf8");
+			if (block.type === "resource" && typeof block.resource?.text === "string") return sum + Buffer.byteLength(block.resource.text, "utf8");
+			return sum;
+		}, 0);
+		if (decodedBytes > 192_000) {
+			send({ jsonrpc: "2.0", id, error: { code: -32602, message: `Prompt exceeds agy 192,000 UTF-8 byte ceiling (${decodedBytes} bytes)` } });
+			continue;
+		}
 		const text = params.prompt.filter((block) => block.type === "text").map((block) => block.text).join("\n");
 		// agy runs these slash commands itself instead of prompting the model.
 		const joined = params.prompt.filter((block) => block.type === "text").map((block) => block.text).join("").trim();

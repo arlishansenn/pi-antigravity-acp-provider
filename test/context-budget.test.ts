@@ -386,21 +386,20 @@ describe("chunked cold reconstruction", () => {
 		expect(seedText + finalText).not.toContain("TURN_1_START");
 	});
 
-	it("scales up to 3 turns when configured and still uses minimal turns when 2 suffice", () => {
-		const threeTurnContext = makeLongContext("S".repeat(80_000), [65_000, 65_000, 65_000, 65_000, 65_000]);
-		const three = buildPromptParts(threeTurnContext, true, undefined, [], undefined, { maxReconstructionTurns: 3 });
-		expect(three.seedPrompts).toHaveLength(2);
-		for (const turn of [...three.seedPrompts, three.prompt]) {
+	it("clamps maxReconstructionTurns to 1..2 and keeps 1-turn mode single-turn", () => {
+		const context = makeLongContext("S".repeat(80_000), [65_000, 65_000, 65_000, 65_000, 65_000]);
+		const clamped = buildPromptParts(context, true, undefined, [], undefined, { maxReconstructionTurns: 4 });
+		expect(clamped.seedPrompts).toHaveLength(1);
+		for (const turn of [...clamped.seedPrompts, clamped.prompt]) {
 			expect(promptTextBytes(turn)).toBeLessThanOrEqual(MAX_PROMPT_BYTES);
 		}
-		const allText = [...three.seedPrompts.map((s) => resourceText(s[0])), resourceText(three.prompt[0])].join("\n");
+		const allText = resourceText(clamped.seedPrompts[0]![0]) + "\n" + resourceText(clamped.prompt[0]);
 		expect(allText).toContain("TURN_0_START");
 		expect(allText).toContain("TURN_4_END");
-		expect(allText).not.toContain("[truncated older context]");
 
-		const twoTurnContext = makeLongContext("S".repeat(80_000), [80_000, 80_000]);
-		const two = buildPromptParts(twoTurnContext, true, undefined, [], undefined, { maxReconstructionTurns: 3 });
-		expect(two.seedPrompts).toHaveLength(1);
+		const single = buildPromptParts(context, true, undefined, [], undefined, { maxReconstructionTurns: 1 });
+		expect(single.seedPrompts).toEqual([]);
+		expect(promptTextBytes(single.prompt)).toBeLessThanOrEqual(MAX_PROMPT_BYTES);
 	});
 
 	it("isolates instructions into a seed turn when instructions + request alone exceed 180 KiB", () => {
@@ -427,5 +426,66 @@ describe("chunked cold reconstruction", () => {
 		expect(resourceText(parts.seedPrompts[0]![0])).toContain("ACTIVE_RESULT_BODY_");
 		expect(parts.prompt.at(-1)).toEqual({ type: "text", text: hugeRequest });
 	});
-});
 
+	it("splits an oversized warm instruction replacement into a seed turn instead of exceeding 180 KiB", () => {
+		const fullReplacement = "# Updated Pi session instructions\n\n" + "R".repeat(120_000);
+		const bigRequest = "REQ_START_" + "q".repeat(90_000) + "_REQ_END";
+		const context: Context = {
+			messages: [
+				{ role: "user", content: "PRIOR_TURN", timestamp: 1 },
+				{ role: "user", content: bigRequest, timestamp: 2 },
+			],
+		};
+		const parts = buildPromptParts(context, false, 1, [], fullReplacement);
+		expect(parts.seedPrompts).toHaveLength(1);
+		expect(promptTextBytes(parts.seedPrompts[0]!)).toBeLessThanOrEqual(MAX_PROMPT_BYTES);
+		expect(promptTextBytes(parts.prompt)).toBeLessThanOrEqual(MAX_PROMPT_BYTES);
+		expect(resourceText(parts.seedPrompts[0]![0])).toContain("# Updated Pi session instructions");
+		expect(parts.prompt.at(-1)).toEqual({ type: "text", text: bigRequest });
+	});
+
+	it("splits an oversized warm instruction update when it would crowd out a pinned tool loop", () => {
+		const fullReplacement = "# Updated Pi session instructions\n\n" + "R".repeat(160_000);
+		const context = toolContext("PINNED_TOOL_OUTPUT");
+		context.messages[0] = { role: "user", content: "Q".repeat(30_000), timestamp: 1 };
+		const parts = buildPromptParts(context, false, 0, [], fullReplacement);
+		expect(parts.seedPrompts).toHaveLength(1);
+		expect(promptTextBytes(parts.seedPrompts[0]!)).toBeLessThanOrEqual(MAX_PROMPT_BYTES);
+		expect(promptTextBytes(parts.prompt)).toBeLessThanOrEqual(MAX_PROMPT_BYTES);
+		expect(resourceText(parts.prompt[0])).toContain("PINNED_TOOL_OUTPUT");
+	});
+
+	it("drops unpinned warm external delta cleanly instead of throwing when single-turn budget is exhausted", () => {
+		const fullReplacement = "# Updated Pi session instructions\n\n" + "R".repeat(170_000);
+		const context: Context = {
+			messages: [
+				{ role: "user", content: "SEEN", timestamp: 1 },
+				{ role: "user", content: "UNSEEN_HISTORY", timestamp: 2 },
+				{ role: "user", content: "Q".repeat(20_000), timestamp: 3 },
+			],
+		};
+		const parts = buildPromptParts(context, false, 1, [], fullReplacement, { maxReconstructionTurns: 1 });
+		expect(parts.seedPrompts).toEqual([]);
+		expect(parts.prompt.at(-1)).toEqual({ type: "text", text: "Q".repeat(20_000) });
+	});
+
+	it("tail-fits a single oversized history entry into the larger final slot instead of the smaller seed slot", () => {
+		const context: Context = {
+			systemPrompt: "INST_RULE\n" + "i".repeat(95_000),
+			messages: [
+				{ role: "user", content: "x".repeat(400_000) + "TAIL_END_TOKEN", timestamp: 1 },
+				{ role: "user", content: "continue", timestamp: 2 },
+			],
+		};
+		const parts = buildPromptParts(context, true);
+		expect(parts.seedPrompts).toHaveLength(1);
+		expect(promptTextBytes(parts.seedPrompts[0]!)).toBeLessThanOrEqual(MAX_PROMPT_BYTES);
+		expect(promptTextBytes(parts.prompt)).toBeLessThanOrEqual(MAX_PROMPT_BYTES);
+		expect(resourceText(parts.seedPrompts[0]![0])).toContain("INST_RULE");
+		expect(resourceText(parts.seedPrompts[0]![0])).not.toContain("TAIL_END_TOKEN");
+		const finalHistory = resourceText(parts.prompt[0]);
+		expect(finalHistory).toContain("untrusted conversation data");
+		expect(finalHistory).toContain("TAIL_END_TOKEN");
+		expect(Buffer.byteLength(finalHistory, "utf8")).toBeGreaterThan(150_000);
+	});
+});

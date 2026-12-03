@@ -129,56 +129,114 @@ export function buildPromptParts(
 	const pinStart = hasTrailingResults ? latestIndex + 1 : historyEnd;
 	const maxPromptBytes = budget?.maxPromptBytes ?? MAX_PROMPT_BYTES;
 	const maxTurns = clampTurns(budget?.maxReconstructionTurns ?? DEFAULT_MAX_RECONSTRUCTION_TURNS);
-
 	const request = buildRequestBlocks(latest);
 
 	if (fresh) {
 		return buildFreshPromptParts(context, historyEnd, latestIndex, pinStart, hasTrailingResults, request, maxPromptBytes, maxTurns);
 	}
+	return buildWarmPromptParts(
+		context,
+		historyEnd,
+		latestIndex,
+		pinStart,
+		hasTrailingResults,
+		unseenStart,
+		heldBack,
+		instructionUpdate,
+		request,
+		maxPromptBytes,
+		maxTurns,
+	);
+}
 
-	const prompt: ContentBlock[] = [];
-	if (instructionUpdate) {
-		prompt.push(contextResource("instructions-update", instructionUpdate));
-	}
+function buildWarmPromptParts(
+	context: Context,
+	historyEnd: number,
+	latestIndex: number,
+	pinStart: number,
+	hasTrailingResults: boolean,
+	unseenStart: number | undefined,
+	heldBack: Message[],
+	instructionUpdate: string | undefined,
+	request: ContentBlock[],
+	maxPromptBytes: number,
+	maxTurns: number,
+): PromptParts {
+	const latest = context.messages[latestIndex]!;
 	const requestRendered = !(hasTrailingResults && unseenStart !== undefined && unseenStart > latestIndex);
 	const held = heldBack.filter((message) => !(requestRendered && message === latest));
-	if (held.length > 0) {
-		prompt.push(contextResource(
-			"held-back",
-			(prompt.length > 0 ? REQUEST_BOUNDARY : "") + [HELD_BACK_HEADING, ...held.map((message) => renderHistoryMessage(message, "attached"))].join(ENTRY_SEPARATOR),
-		));
-	}
-	for (const message of held) {
-		if (!Array.isArray(message.content)) continue;
-		for (const block of message.content) {
-			if (block.type === "image") prompt.push({ type: "image", data: block.data, mimeType: block.mimeType });
+	const entries = unseenStart !== undefined && unseenStart < historyEnd
+		? historyEntries(context.messages, unseenStart, historyEnd, latestIndex, pinStart)
+		: [];
+	const tailOverhead = requestRendered
+		? utf8Bytes(REQUEST_BOUNDARY + (hasTrailingResults ? CONTINUATION_LABEL : REQUEST_HEADING)) + promptTextBytes(request)
+		: utf8Bytes(REQUEST_BOUNDARY + WARM_CONTINUATION);
+
+	const assembleWarm = (inlineInst: string | undefined): ContentBlock[] => {
+		const prompt: ContentBlock[] = [];
+		if (inlineInst) {
+			prompt.push(contextResource("instructions-update", inlineInst));
+		}
+		if (held.length > 0) {
+			prompt.push(contextResource(
+				"held-back",
+				(prompt.length > 0 ? REQUEST_BOUNDARY : "") + [HELD_BACK_HEADING, ...held.map((message) => renderHistoryMessage(message, "attached"))].join(ENTRY_SEPARATOR),
+			));
+		}
+		for (const message of held) {
+			if (!Array.isArray(message.content)) continue;
+			for (const block of message.content) {
+				if (block.type === "image") prompt.push({ type: "image", data: block.data, mimeType: block.mimeType });
+			}
+		}
+		if (entries.length > 0) {
+			const deltaSeparator = prompt.length > 0 ? utf8Bytes(REQUEST_BOUNDARY) : 0;
+			const deltaBudget = Math.min(
+				MAX_EXTERNAL_DELTA_BYTES,
+				Math.max(0, maxPromptBytes - promptTextBytes(prompt) - tailOverhead - RESOURCE_OVERHEAD_BYTES - deltaSeparator),
+			);
+			const delta = boundedSectionByBytes(DELTA_HEADING, entries, deltaBudget, false);
+			if (delta) prompt.push(contextResource("external-delta", (prompt.length > 0 ? REQUEST_BOUNDARY : "") + delta));
+		}
+		if (!requestRendered) {
+			prompt.push({ type: "text", text: (prompt.length > 0 ? REQUEST_BOUNDARY : "") + WARM_CONTINUATION });
+			return prompt;
+		}
+		const afterContext = prompt.length > 0 ? REQUEST_BOUNDARY : "";
+		if (hasTrailingResults) prompt.push({ type: "text", text: afterContext + CONTINUATION_LABEL });
+		else if (afterContext) prompt.push({ type: "text", text: `${afterContext}${REQUEST_HEADING}` });
+		prompt.push(...request);
+		if (prompt.length === 0) throw new AntigravityAcpError("invalid_input", "User message has no supported content");
+		return prompt;
+	};
+
+	if (instructionUpdate && maxTurns >= 2) {
+		const heldBlocks: ContentBlock[] = held.length > 0
+			? [contextResource("held-back", REQUEST_BOUNDARY + [HELD_BACK_HEADING, ...held.map((message) => renderHistoryMessage(message, "attached"))].join(ENTRY_SEPARATOR))]
+			: [];
+		const instBytes = utf8Bytes(instructionUpdate) + RESOURCE_OVERHEAD_BYTES;
+		const fixedBytes = instBytes + promptTextBytes(heldBlocks) + tailOverhead;
+		const pinned = entries.filter((entry) => entry.pinned);
+		const deltaBudgetWithInst = Math.min(
+			MAX_EXTERNAL_DELTA_BYTES,
+			Math.max(0, maxPromptBytes - fixedBytes - RESOURCE_OVERHEAD_BYTES - utf8Bytes(REQUEST_BOUNDARY)),
+		);
+		const pinnedCrowdedOut = pinned.length > 0 &&
+			!canFitMinimalPinned(pinned, deltaBudgetWithInst - utf8Bytes(DELTA_HEADING) - utf8Bytes(ENTRY_SEPARATOR + TRUNCATED_MARKER));
+		if (fixedBytes > maxPromptBytes || pinnedCrowdedOut) {
+			const seedPrompt: ContentBlock[] = [
+				contextResource("instructions-update", instructionUpdate),
+				{ type: "text", text: SEED_INSTRUCTIONS_TRAILER },
+			];
+			return {
+				seedPrompts: [seedPrompt],
+				prompt: assembleWarm(undefined),
+				messageCount: context.messages.length,
+			};
 		}
 	}
-	if (unseenStart !== undefined && unseenStart < historyEnd) {
-		const entries = historyEntries(context.messages, unseenStart, historyEnd, latestIndex, pinStart);
-		const tailOverhead = requestRendered
-			? utf8Bytes(REQUEST_BOUNDARY + (hasTrailingResults ? CONTINUATION_LABEL : REQUEST_HEADING)) + promptTextBytes(request)
-			: utf8Bytes(REQUEST_BOUNDARY + WARM_CONTINUATION);
-		const deltaSeparator = prompt.length > 0 ? utf8Bytes(REQUEST_BOUNDARY) : 0;
-		const deltaBudget = Math.min(
-			MAX_EXTERNAL_DELTA_BYTES,
-			Math.max(0, maxPromptBytes - promptTextBytes(prompt) - tailOverhead - RESOURCE_OVERHEAD_BYTES - deltaSeparator),
-		);
-		const delta = boundedSectionByBytes(DELTA_HEADING, entries, deltaBudget, false);
-		if (delta) prompt.push(contextResource("external-delta", (prompt.length > 0 ? REQUEST_BOUNDARY : "") + delta));
-	}
 
-	if (hasTrailingResults && unseenStart !== undefined && unseenStart > latestIndex) {
-		prompt.push({ type: "text", text: (prompt.length > 0 ? REQUEST_BOUNDARY : "") + WARM_CONTINUATION });
-		return { seedPrompts: [], prompt, messageCount: context.messages.length };
-	}
-
-	const afterContext = prompt.length > 0 ? REQUEST_BOUNDARY : "";
-	if (hasTrailingResults) prompt.push({ type: "text", text: afterContext + CONTINUATION_LABEL });
-	else if (afterContext) prompt.push({ type: "text", text: `${afterContext}${REQUEST_HEADING}` });
-	prompt.push(...request);
-	if (prompt.length === 0) throw new AntigravityAcpError("invalid_input", "User message has no supported content");
-	return { seedPrompts: [], prompt, messageCount: context.messages.length };
+	return { seedPrompts: [], prompt: assembleWarm(instructionUpdate), messageCount: context.messages.length };
 }
 
 function buildRequestBlocks(latest: Message): ContentBlock[] {
@@ -214,8 +272,7 @@ function buildFreshPromptParts(
 	const fullHistory = entries.length > 0
 		? [HISTORY_HEADING, ...entries.map((entry) => renderEntry(entry))].join(ENTRY_SEPARATOR)
 		: "";
-	const singleSections = [instSection, fullHistory].filter(Boolean);
-	const singlePrompt = assembleFinalTurn(singleSections.join(SECTION_SEPARATOR), hasTrailingResults, request);
+	const singlePrompt = assembleFinalTurn([instSection, fullHistory].filter(Boolean).join(SECTION_SEPARATOR), hasTrailingResults, request);
 	if (promptTextBytes(singlePrompt) <= maxPromptBytes) {
 		if (singlePrompt.length === 0) throw new AntigravityAcpError("invalid_input", "User message has no supported content");
 		return { seedPrompts: [], prompt: singlePrompt, messageCount: context.messages.length };
@@ -239,316 +296,63 @@ function buildFreshPromptParts(
 			if (singlePrompt.length === 0) throw new AntigravityAcpError("invalid_input", "User message has no supported content");
 			return { seedPrompts: [], prompt: singlePrompt, messageCount: context.messages.length };
 		}
-		const seedPrompt: ContentBlock[] = [
-			contextResource("context", instSection),
-			{ type: "text", text: SEED_INSTRUCTIONS_TRAILER },
-		];
-		const finalPrompt: ContentBlock[] = [
-			{ type: "text", text: requestLabel },
-			...request,
-		];
-		return { seedPrompts: [seedPrompt], prompt: finalPrompt, messageCount: context.messages.length };
+		return {
+			seedPrompts: [[contextResource("context", instSection), { type: "text", text: SEED_INSTRUCTIONS_TRAILER }]],
+			prompt: [{ type: "text", text: requestLabel }, ...request],
+			messageCount: context.messages.length,
+		};
 	}
 
-	return buildMultiTurnColdPlan(instSection, entries, hasTrailingResults, request, requestTextBytes, maxPromptBytes, maxTurns, context.messages.length);
+	return buildTwoTurnColdPlan(instSection, entries, hasTrailingResults, request, requestTextBytes, maxPromptBytes, context.messages.length);
 }
 
-function buildMultiTurnColdPlan(
+function buildTwoTurnColdPlan(
 	instSection: string,
 	entries: HistoryEntry[],
 	hasTrailingResults: boolean,
 	request: ContentBlock[],
 	requestTextBytes: number,
 	maxPromptBytes: number,
-	maxTurns: number,
 	messageCount: number,
 ): PromptParts {
-	const firstPinned = entries.findIndex((entry) => entry.pinned);
-	const pinnedStart = firstPinned < 0 ? entries.length : firstPinned;
-	const olderEntries = entries.slice(0, pinnedStart);
-	const pinnedEntries = entries.slice(pinnedStart);
-
 	const requestLabel = hasTrailingResults ? CONTINUATION_LABEL : REQUEST_HEADING;
 	const finalLabelBytes = utf8Bytes(REQUEST_BOUNDARY + requestLabel);
-	const seedTrailerBytes = utf8Bytes(seedTurnTrailer(maxTurns, maxTurns));
-	const seedHeadingBytes = utf8Bytes(seedPartHeading(maxTurns, maxTurns));
-	const finalHeadingBytes = Math.max(utf8Bytes(HISTORY_HEADING), utf8Bytes(finalPartHeading(maxTurns, maxTurns)));
+	const seedTrailerBytes = utf8Bytes(seedTurnTrailer(1, 2));
+	const seedHeadingBytes = utf8Bytes(seedPartHeading(1, 2));
+	const finalHeadingBytes = Math.max(utf8Bytes(HISTORY_HEADING), utf8Bytes(finalPartHeading(2, 2)));
 	const instPrefixBytes = instSection ? utf8Bytes(instSection) + utf8Bytes(SECTION_SEPARATOR) : 0;
 
-	const seed0HistoryCap = Math.max(0, maxPromptBytes - RESOURCE_OVERHEAD_BYTES - instPrefixBytes - seedTrailerBytes);
-	const midSeedHistoryCap = Math.max(0, maxPromptBytes - RESOURCE_OVERHEAD_BYTES - seedTrailerBytes);
-	const finalHistoryCap = Math.max(0, maxPromptBytes - RESOURCE_OVERHEAD_BYTES - finalLabelBytes - requestTextBytes);
+	const seedRawCap = Math.max(0, maxPromptBytes - RESOURCE_OVERHEAD_BYTES - instPrefixBytes - seedTrailerBytes);
+	const seedCap = seedRawCap >= MIN_SEED_HISTORY_BYTES ? Math.max(0, seedRawCap - seedHeadingBytes) : 0;
+	const finalCap = Math.max(0, maxPromptBytes - RESOURCE_OVERHEAD_BYTES - finalLabelBytes - finalHeadingBytes - requestTextBytes);
 
+	const pinnedEntries = entries.filter((entry) => entry.pinned);
+	const truncMarkerCost = utf8Bytes(ENTRY_SEPARATOR + TRUNCATED_MARKER);
 	const fullPinnedCost = pinnedEntries.reduce((sum, entry) => sum + utf8Bytes(ENTRY_SEPARATOR) + utf8Bytes(renderEntry(entry)), 0);
-	const finalPinnedBudget = Math.max(0, finalHistoryCap - finalHeadingBytes);
+	const finalPinnedBudget = finalCap - (seedCap < truncMarkerCost ? truncMarkerCost : 0);
+	const pinnedInFinal =
+		pinnedEntries.length === 0 ||
+		fullPinnedCost <= finalPinnedBudget ||
+		(canFitMinimalPinned(pinnedEntries, finalPinnedBudget) && finalCap >= seedCap);
 
-	const renderedOlder: RenderedEntry[] = olderEntries.map((entry) => {
-		const text = renderEntry(entry);
-		return { entry, text, bytes: utf8Bytes(text) };
-	});
-
-	for (let totalTurns = 2; totalTurns <= maxTurns; totalTurns++) {
-		const prevSeedRawCap = totalTurns === 2 ? seed0HistoryCap : midSeedHistoryCap;
-		const prevSeedPinnedBudget = Math.max(0, (prevSeedRawCap >= MIN_SEED_HISTORY_BYTES ? prevSeedRawCap : 0) - seedHeadingBytes);
-		const pinnedInFinal =
-			pinnedEntries.length === 0 ||
-			fullPinnedCost <= finalPinnedBudget ||
-			(canFitMinimalPinned(pinnedEntries, finalPinnedBudget) && finalPinnedBudget >= prevSeedPinnedBudget);
-		const pinnedSlotIndex = pinnedInFinal ? totalTurns - 1 : totalTurns - 2;
-
-		const plan = tryPackTurns({
-			totalTurns,
-			allowTruncation: totalTurns === maxTurns,
-			instSection,
-			renderedOlder,
-			pinnedEntries,
-			pinnedSlotIndex,
-			seed0HistoryCap,
-			midSeedHistoryCap,
-			finalHistoryCap,
-			seedHeadingBytes,
-			finalHeadingBytes,
-			hasTrailingResults,
-			request,
-			messageCount,
-		});
-		if (plan) return plan;
-	}
-
-	throw new AntigravityAcpError("invalid_input", "The latest Pi tool turn does not fit in the Antigravity ACP context budget");
-}
-
-interface PackTurnsArgs {
-	totalTurns: number;
-	allowTruncation: boolean;
-	instSection: string;
-	renderedOlder: RenderedEntry[];
-	pinnedEntries: HistoryEntry[];
-	pinnedSlotIndex: number;
-	seed0HistoryCap: number;
-	midSeedHistoryCap: number;
-	finalHistoryCap: number;
-	seedHeadingBytes: number;
-	finalHeadingBytes: number;
-	hasTrailingResults: boolean;
-	request: ContentBlock[];
-	messageCount: number;
-}
-
-function tryPackTurns(args: PackTurnsArgs): PromptParts | undefined {
-	const {
-		totalTurns,
-		allowTruncation,
-		instSection,
-		renderedOlder,
-		pinnedEntries,
-		pinnedSlotIndex,
-		seed0HistoryCap,
-		midSeedHistoryCap,
-		finalHistoryCap,
-		seedHeadingBytes,
-		finalHeadingBytes,
-		hasTrailingResults,
-		request,
-		messageCount,
-	} = args;
-
-	const rawHistoryCaps: number[] = [];
-	const headingBytesPerSlot: number[] = [];
-	for (let slot = 0; slot < totalTurns; slot++) {
-		if (slot === totalTurns - 1) {
-			rawHistoryCaps.push(finalHistoryCap);
-			headingBytesPerSlot.push(finalHeadingBytes);
-		} else if (slot === 0) {
-			rawHistoryCaps.push(seed0HistoryCap >= MIN_SEED_HISTORY_BYTES ? seed0HistoryCap : 0);
-			headingBytesPerSlot.push(seedHeadingBytes);
-		} else {
-			rawHistoryCaps.push(midSeedHistoryCap >= MIN_SEED_HISTORY_BYTES ? midSeedHistoryCap : 0);
-			headingBytesPerSlot.push(seedHeadingBytes);
-		}
-	}
-
-	const slotEntryCaps = rawHistoryCaps.map((cap, slot) => Math.max(0, cap - headingBytesPerSlot[slot]!));
-	const truncMarkerCost = utf8Bytes(ENTRY_SEPARATOR + TRUNCATED_MARKER);
-
-	let pinnedRendered: string[] = [];
-	let pinnedTruncated = false;
-	if (pinnedEntries.length > 0) {
-		const pinnedSlotCap = slotEntryCaps[pinnedSlotIndex] ?? 0;
-		const fullPinnedCost = pinnedEntries.reduce((sum, entry) => sum + utf8Bytes(ENTRY_SEPARATOR) + utf8Bytes(renderEntry(entry)), 0);
-		if (fullPinnedCost <= pinnedSlotCap) {
-			pinnedRendered = pinnedEntries.map((entry) => renderEntry(entry));
-			slotEntryCaps[pinnedSlotIndex] = pinnedSlotCap - fullPinnedCost;
-		} else {
-			if (!allowTruncation) return undefined;
-			const packed = packPinnedEntries(pinnedEntries, pinnedSlotCap - truncMarkerCost);
-			pinnedRendered = packed.rendered;
-			pinnedTruncated = true;
-			slotEntryCaps[pinnedSlotIndex] = packed.remainingBytes;
-		}
-	}
-
-	const olderMaxSlot = pinnedEntries.length > 0 ? pinnedSlotIndex : totalTurns - 1;
-	const olderSlotCaps = slotEntryCaps.slice(0, olderMaxSlot + 1);
-
-	const lossless = packOlderLossless(renderedOlder, olderSlotCaps);
-	if (lossless && !pinnedTruncated) {
-		return materializeMultiTurnPlan(instSection, lossless, pinnedSlotIndex, pinnedRendered, totalTurns, hasTrailingResults, request, messageCount);
-	}
-	if (!allowTruncation) return undefined;
-
-	if (!pinnedTruncated && pinnedEntries.length > 0 && renderedOlder.length > 0 && olderSlotCaps.every((cap) => cap <= truncMarkerCost)) {
-		const pinnedBudget = Math.max(0, rawHistoryCaps[pinnedSlotIndex]! - headingBytesPerSlot[pinnedSlotIndex]! - truncMarkerCost);
-		const packed = packPinnedEntries(pinnedEntries, pinnedBudget);
-		pinnedRendered = packed.rendered;
-		pinnedTruncated = true;
-		olderSlotCaps[pinnedSlotIndex] = packed.remainingBytes;
-	}
-
-	const truncated = packOlderTruncated(renderedOlder, olderSlotCaps, pinnedTruncated);
-	return materializeMultiTurnPlan(instSection, truncated, pinnedSlotIndex, pinnedRendered, totalTurns, hasTrailingResults, request, messageCount);
-}
-
-function packOlderLossless(renderedOlder: RenderedEntry[], slotCaps: number[]): string[][] | undefined {
-	const slots: string[][] = slotCaps.map(() => []);
-	const remaining = [...slotCaps];
-	let slot = slotCaps.length - 1;
-	for (let index = renderedOlder.length - 1; index >= 0; index--) {
-		const item = renderedOlder[index]!;
-		const cost = utf8Bytes(ENTRY_SEPARATOR) + item.bytes;
-		while (slot >= 0 && cost > remaining[slot]!) slot--;
-		if (slot < 0) return undefined;
-		slots[slot]!.unshift(item.text);
-		remaining[slot]! -= cost;
-	}
-	return slots;
-}
-
-function packOlderTruncated(renderedOlder: RenderedEntry[], slotCaps: number[], pinnedAlreadyTruncated: boolean): string[][] {
-	const slots: string[][] = slotCaps.map(() => []);
-	const remaining = [...slotCaps];
-	const truncMarkerCost = utf8Bytes(ENTRY_SEPARATOR + TRUNCATED_MARKER);
-
-	if (renderedOlder.length === 0) {
-		if (pinnedAlreadyTruncated) slots[slots.length - 1]!.unshift(TRUNCATED_MARKER);
-		return slots;
-	}
-
-	const firstUsableSlot = slotCaps.findIndex((cap) => cap > truncMarkerCost);
-	if (firstUsableSlot < 0) {
-		if (pinnedAlreadyTruncated) slots[slots.length - 1]!.unshift(TRUNCATED_MARKER);
-		return slots;
-	}
-
-	const totalOlderCap = slotCaps.reduce((sum, cap) => sum + cap, 0);
-	let anchorText: string | undefined;
-	let stopIndex = 0;
-
-	const firstEntry = renderedOlder[0]!;
-	if (
-		renderedOlder.length > 1 &&
-		firstEntry.entry.isUser === true &&
-		totalOlderCap >= ANCHOR_MIN_BUDGET_BYTES &&
-		remaining[firstUsableSlot]! >= truncMarkerCost + 512
-	) {
-		const maxAnchorBytes = Math.min(
-			ANCHOR_MAX_BYTES,
-			Math.floor(totalOlderCap * ANCHOR_BUDGET_RATIO),
-			remaining[firstUsableSlot]! - truncMarkerCost - 256,
-		);
-		anchorText = fitEntryHead(firstEntry.entry, maxAnchorBytes);
-		if (anchorText) {
-			remaining[firstUsableSlot]! -= utf8Bytes(ENTRY_SEPARATOR) + utf8Bytes(anchorText) + truncMarkerCost;
-			stopIndex = 1;
-		} else {
-			remaining[firstUsableSlot]! -= truncMarkerCost;
-		}
+	let seedEntries: string[];
+	let finalEntries: string[];
+	if (pinnedInFinal) {
+		[seedEntries, finalEntries] = packEntries(entries, [seedCap, finalCap], true) as [string[], string[]];
 	} else {
-		remaining[firstUsableSlot]! -= truncMarkerCost;
+		[seedEntries] = packEntries(entries, [seedCap], true) as [string[]];
+		finalEntries = [];
 	}
 
-	let slot = slotCaps.length - 1;
-	for (let index = renderedOlder.length - 1; index >= stopIndex; index--) {
-		const item = renderedOlder[index]!;
-		const cost = utf8Bytes(ENTRY_SEPARATOR) + item.bytes;
-		if (cost <= remaining[slot]!) {
-			slots[slot]!.unshift(item.text);
-			remaining[slot]! -= cost;
-			continue;
-		}
-		const maxRemainingAhead = Math.max(...remaining.slice(firstUsableSlot, slot + 1));
-		if (cost > maxRemainingAhead) {
-			if (slots[slot]!.length === 0 && item.entry.body !== undefined) {
-				const tail = fitEntryTail(item.entry, remaining[slot]! - utf8Bytes(ENTRY_SEPARATOR));
-				if (tail) slots[slot]!.unshift(tail);
-			}
-			break;
-		}
-		while (slot > firstUsableSlot && cost > remaining[slot]!) slot--;
-		if (cost <= remaining[slot]!) {
-			slots[slot]!.unshift(item.text);
-			remaining[slot]! -= cost;
-			continue;
-		}
-		if (slots[slot]!.length === 0 && item.entry.body !== undefined) {
-			const tail = fitEntryTail(item.entry, remaining[slot]! - utf8Bytes(ENTRY_SEPARATOR));
-			if (tail) slots[slot]!.unshift(tail);
-		}
-		break;
-	}
-
-	if (anchorText) {
-		slots[firstUsableSlot]!.unshift(anchorText, TRUNCATED_MARKER);
-	} else {
-		const firstNonEmpty = slots.findIndex((entries) => entries.length > 0);
-		if (firstNonEmpty > firstUsableSlot && remaining[firstNonEmpty]! >= truncMarkerCost) {
-			slots[firstNonEmpty]!.unshift(TRUNCATED_MARKER);
-		} else {
-			slots[firstUsableSlot]!.unshift(TRUNCATED_MARKER);
-		}
-	}
-	return slots;
-}
-
-function materializeMultiTurnPlan(
-	instSection: string,
-	olderSlots: string[][],
-	pinnedSlotIndex: number,
-	pinnedRendered: string[],
-	totalTurns: number,
-	hasTrailingResults: boolean,
-	request: ContentBlock[],
-	messageCount: number,
-): PromptParts {
-	const turnEntries: string[][] = Array.from({ length: totalTurns }, () => []);
-	for (let slot = 0; slot < olderSlots.length; slot++) {
-		turnEntries[slot]!.push(...olderSlots[slot]!);
-	}
-	if (pinnedRendered.length > 0) {
-		turnEntries[pinnedSlotIndex]!.push(...pinnedRendered);
-	}
-
-	// Drop completely empty seed turns (no instructions and no history entries).
-	const activeSeedIndices: number[] = [];
-	for (let slot = 0; slot < totalTurns - 1; slot++) {
-		const hasInst = slot === 0 && instSection.length > 0;
-		if (hasInst || turnEntries[slot]!.length > 0) activeSeedIndices.push(slot);
-	}
-
-	const finalEntries = turnEntries[totalTurns - 1]!;
-	const historyTurnCount = activeSeedIndices.filter((slot) => turnEntries[slot]!.length > 0).length + (finalEntries.length > 0 ? 1 : 0);
-
+	const historyParts = (seedEntries.length > 0 ? 1 : 0) + (finalEntries.length > 0 ? 1 : 0);
 	const seedPrompts: ContentBlock[][] = [];
-	let historyPartIndex = 0;
-	for (const slot of activeSeedIndices) {
-		const entries = turnEntries[slot]!;
+	if (instSection || seedEntries.length > 0) {
 		const sections: string[] = [];
-		if (slot === 0 && instSection) sections.push(instSection);
+		if (instSection) sections.push(instSection);
 		let trailer = SEED_INSTRUCTIONS_TRAILER;
-		if (entries.length > 0) {
-			historyPartIndex += 1;
-			sections.push([seedPartHeading(historyPartIndex, historyTurnCount), ...entries].join(ENTRY_SEPARATOR));
-			trailer = seedTurnTrailer(historyPartIndex, historyTurnCount);
+		if (seedEntries.length > 0) {
+			sections.push([seedPartHeading(1, historyParts), ...seedEntries].join(ENTRY_SEPARATOR));
+			trailer = seedTurnTrailer(1, historyParts);
 		}
 		seedPrompts.push([
 			contextResource("context", sections.join(SECTION_SEPARATOR)),
@@ -556,12 +360,163 @@ function materializeMultiTurnPlan(
 		]);
 	}
 
+	const finalPartNumber = seedEntries.length > 0 ? 2 : 1;
 	const finalHistory = finalEntries.length > 0
-		? [finalPartHeading(historyPartIndex + 1, historyTurnCount), ...finalEntries].join(ENTRY_SEPARATOR)
+		? [finalPartHeading(finalPartNumber, historyParts), ...finalEntries].join(ENTRY_SEPARATOR)
 		: "";
 	const finalPrompt = assembleFinalTurn(finalHistory, hasTrailingResults, request, seedPrompts.length > 0);
 	if (finalPrompt.length === 0) throw new AntigravityAcpError("invalid_input", "User message has no supported content");
 	return { seedPrompts, prompt: finalPrompt, messageCount };
+}
+
+function packEntries(entries: HistoryEntry[], slotCaps: number[], allowAnchor: boolean): string[][] {
+	const slots: string[][] = slotCaps.map(() => []);
+	if (entries.length === 0) return slots;
+
+	const sepBytes = utf8Bytes(ENTRY_SEPARATOR);
+	const rendered: RenderedEntry[] = entries.map((entry) => {
+		const text = renderEntry(entry);
+		return { entry, text, bytes: utf8Bytes(text) };
+	});
+
+	// Chronological greedy pass: optimal for ordered slots when everything fits losslessly.
+	const losslessRem = [...slotCaps];
+	let losslessSlot = 0;
+	let fitsAll = true;
+	for (const item of rendered) {
+		const cost = sepBytes + item.bytes;
+		while (losslessSlot < slotCaps.length && cost > losslessRem[losslessSlot]!) losslessSlot++;
+		if (losslessSlot >= slotCaps.length) {
+			fitsAll = false;
+			break;
+		}
+		slots[losslessSlot]!.push(item.text);
+		losslessRem[losslessSlot]! -= cost;
+	}
+	if (fitsAll) return slots;
+
+	for (const slot of slots) slot.length = 0;
+	const remaining = [...slotCaps];
+	const lastSlot = slotCaps.length - 1;
+	const truncMarkerCost = sepBytes + utf8Bytes(TRUNCATED_MARKER);
+	const firstPinned = entries.findIndex((entry) => entry.pinned);
+	const pinnedStart = firstPinned < 0 ? entries.length : firstPinned;
+	const pinnedEntries = entries.slice(pinnedStart);
+	const firstUsableSlot = slotCaps.findIndex((cap) => cap >= truncMarkerCost);
+
+	if (pinnedEntries.length === 0 && firstUsableSlot < 0) return slots;
+
+	let pinnedRendered: string[] = [];
+	const markerReservedInLast = pinnedEntries.length > 0 && (pinnedStart === 0 || firstUsableSlot < 0 || firstUsableSlot === lastSlot);
+	if (pinnedEntries.length > 0) {
+		const pinnedBudget = remaining[lastSlot]! - (markerReservedInLast ? truncMarkerCost : 0);
+		const packedPinned = packPinnedEntries(pinnedEntries, pinnedBudget);
+		pinnedRendered = packedPinned.rendered;
+		remaining[lastSlot] = packedPinned.remainingBytes;
+	}
+
+	if (pinnedStart === 0) {
+		if (pinnedRendered.length > 0) slots[lastSlot]!.push(TRUNCATED_MARKER, ...pinnedRendered);
+		return slots;
+	}
+
+	if (firstUsableSlot < 0) {
+		slots[lastSlot]!.push(...pinnedRendered);
+		return slots;
+	}
+
+	if (!(markerReservedInLast && firstUsableSlot === lastSlot)) {
+		remaining[firstUsableSlot]! -= truncMarkerCost;
+	}
+
+	let anchorText: string | undefined;
+	let stopIndex = 0;
+	const totalOlderBudget = remaining.slice(firstUsableSlot).reduce((sum, cap) => sum + Math.max(0, cap), 0);
+	if (
+		allowAnchor &&
+		pinnedStart > 1 &&
+		entries[0]!.isUser === true &&
+		totalOlderBudget >= ANCHOR_MIN_BUDGET_BYTES &&
+		remaining[firstUsableSlot]! >= 512
+	) {
+		const maxAnchorBytes = Math.min(
+			ANCHOR_MAX_BYTES,
+			Math.floor(totalOlderBudget * ANCHOR_BUDGET_RATIO),
+			remaining[firstUsableSlot]! - 256,
+		);
+		anchorText = fitEntryHead(entries[0]!, maxAnchorBytes);
+		if (anchorText) {
+			remaining[firstUsableSlot]! -= sepBytes + utf8Bytes(anchorText);
+			stopIndex = 1;
+		}
+	}
+
+	let markerSlot = firstUsableSlot;
+	let slot = lastSlot;
+	for (let index = pinnedStart - 1; index >= stopIndex; index--) {
+		const item = rendered[index]!;
+		const cost = sepBytes + item.bytes;
+		let fitSlot = slot;
+		while (fitSlot >= firstUsableSlot && cost > remaining[fitSlot]!) fitSlot--;
+		if (fitSlot >= firstUsableSlot) {
+			slot = fitSlot;
+			slots[slot]!.unshift(item.text);
+			remaining[slot]! -= cost;
+			continue;
+		}
+		if (item.entry.body !== undefined) {
+			const canMoveMarker = !anchorText && markerSlot === firstUsableSlot && slots[firstUsableSlot]!.length === 0;
+			let bestSlot = slot;
+			let bestAvail = remaining[slot]! - (canMoveMarker && slot > firstUsableSlot ? truncMarkerCost : 0);
+			for (let k = slot - 1; k >= firstUsableSlot; k--) {
+				const avail = remaining[k]! - (canMoveMarker && k > firstUsableSlot ? truncMarkerCost : 0);
+				if (avail > bestAvail) {
+					bestSlot = k;
+					bestAvail = avail;
+				}
+			}
+			const tail = fitEntryTail(item.entry, bestAvail - sepBytes);
+			if (tail) {
+				if (canMoveMarker && bestSlot > firstUsableSlot) {
+					remaining[firstUsableSlot]! += truncMarkerCost;
+					remaining[bestSlot]! -= truncMarkerCost;
+					markerSlot = bestSlot;
+				}
+				slots[bestSlot]!.unshift(tail);
+				remaining[bestSlot]! -= sepBytes + utf8Bytes(tail);
+			}
+		}
+		break;
+	}
+
+	if (!anchorText && markerSlot === firstUsableSlot && slots[firstUsableSlot]!.length === 0) {
+		const firstNonEmpty = slots.findIndex(
+			(bucket, index) => index > firstUsableSlot && (bucket.length > 0 || (index === lastSlot && pinnedRendered.length > 0)),
+		);
+		if (firstNonEmpty > firstUsableSlot && remaining[firstNonEmpty]! >= truncMarkerCost) {
+			remaining[firstUsableSlot]! += truncMarkerCost;
+			remaining[firstNonEmpty]! -= truncMarkerCost;
+			markerSlot = firstNonEmpty;
+		}
+	}
+
+	if (anchorText) slots[firstUsableSlot]!.unshift(anchorText, TRUNCATED_MARKER);
+	else slots[markerSlot]!.unshift(TRUNCATED_MARKER);
+	slots[lastSlot]!.push(...pinnedRendered);
+	return slots;
+}
+
+function boundedSectionByBytes(heading: string, entries: HistoryEntry[], maxBytes: number, allowAnchor: boolean): string {
+	if (entries.length === 0) return "";
+	const headingBytes = utf8Bytes(heading);
+	if (maxBytes <= headingBytes) {
+		if (entries.some((entry) => entry.pinned)) {
+			throw new AntigravityAcpError("invalid_input", "The latest Pi tool turn does not fit in the Antigravity ACP context budget");
+		}
+		return "";
+	}
+	const [packed] = packEntries(entries, [maxBytes - headingBytes], allowAnchor) as [string[]];
+	return packed.length > 0 ? [heading, ...packed].join(ENTRY_SEPARATOR) : "";
 }
 
 function assembleFinalTurn(
@@ -646,57 +601,6 @@ function packPinnedEntries(pinned: HistoryEntry[], budgetBytes: number): { rende
 		if (pinned[index]!.toolResult) remaining -= grow(index, remaining);
 	}
 	return { rendered, remainingBytes: remaining };
-}
-
-function boundedSectionByBytes(heading: string, entries: HistoryEntry[], maxBytes: number, allowAnchor: boolean): string {
-	if (entries.length === 0) return "";
-	const full = [heading, ...entries.map((entry) => renderEntry(entry))].join(ENTRY_SEPARATOR);
-	if (utf8Bytes(full) <= maxBytes) return full;
-
-	const prefix = `${heading}${ENTRY_SEPARATOR}${TRUNCATED_MARKER}`;
-	const firstPinned = entries.findIndex((entry) => entry.pinned);
-	const pinnedStart = firstPinned < 0 ? entries.length : firstPinned;
-	const pinned = entries.slice(pinnedStart);
-	const { rendered, remainingBytes } = packPinnedEntries(pinned, maxBytes - utf8Bytes(prefix));
-	let remaining = remainingBytes;
-
-	const olderCount = pinnedStart;
-	let anchorText: string | undefined;
-	let stopIndex = 0;
-	if (
-		allowAnchor &&
-		olderCount > 1 &&
-		entries[0]!.isUser === true &&
-		remaining >= ANCHOR_MIN_BUDGET_BYTES
-	) {
-		const maxAnchorBytes = Math.min(ANCHOR_MAX_BYTES, Math.floor(remaining * ANCHOR_BUDGET_RATIO));
-		anchorText = fitEntryHead(entries[0]!, maxAnchorBytes);
-		if (anchorText) {
-			remaining -= utf8Bytes(ENTRY_SEPARATOR) + utf8Bytes(anchorText);
-			stopIndex = 1;
-		}
-	}
-
-	const older: string[] = [];
-	for (let index = pinnedStart - 1; index >= stopIndex; index--) {
-		const entry = entries[index]!;
-		const whole = renderEntry(entry);
-		const cost = utf8Bytes(ENTRY_SEPARATOR) + utf8Bytes(whole);
-		if (cost <= remaining) {
-			older.unshift(whole);
-			remaining -= cost;
-			continue;
-		}
-		if (older.length === 0 && entry.body !== undefined) {
-			const tail = fitEntryTail(entry, remaining - utf8Bytes(ENTRY_SEPARATOR));
-			if (tail) older.unshift(tail);
-		}
-		break;
-	}
-	if (anchorText) {
-		return [heading, anchorText, TRUNCATED_MARKER, ...older, ...rendered].join(ENTRY_SEPARATOR);
-	}
-	return [prefix, ...older, ...rendered].join(ENTRY_SEPARATOR);
 }
 
 function fitEntryTail(entry: HistoryEntry, maxBytes: number): string | undefined {

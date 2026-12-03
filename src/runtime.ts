@@ -1,6 +1,7 @@
 import type {
 	ContentBlock,
 	InitializeResponse,
+	PromptResponse,
 	RequestPermissionRequest,
 	RequestPermissionResponse,
 	SessionNotification,
@@ -706,6 +707,7 @@ export class AntigravityRuntime {
 			let completeTurn: (() => void) | undefined;
 			let onTurnAbort: (() => void) | undefined;
 			let dropUncommittedSeededBinding = false;
+			let turnCommitted = false;
 			try {
 				await this.modeChanges;
 				this.assertSessionEpoch(key, epoch, sessionEpoch);
@@ -809,49 +811,7 @@ export class AntigravityRuntime {
 				}
 				if (parts.seedPrompts.length > 0) {
 					dropUncommittedSeededBinding = true;
-					const seedMode = selectSeedPermissionMode(binding);
-					binding.seeding = true;
-					try {
-						if (seedMode && seedMode !== binding.mode) {
-							binding.expectedMode = seedMode;
-							await binding.connection.setMode(binding.session.sessionId, seedMode, options.signal);
-						}
-						for (const seedPrompt of parts.seedPrompts) {
-							binding.seedReplyText = "";
-							const seedResponse = await binding.connection.prompt(
-								{ sessionId: binding.session.sessionId, prompt: seedPrompt },
-								options.signal,
-							);
-							if (binding.abortRequested || seedResponse.stopReason === "cancelled") throw abortError();
-							const seedUsage = usageFromPrompt(seedResponse, model);
-							this.metrics.record(seedResponse, seedUsage);
-							const seedQuota = seedUsage.totalTokens === 0 || seedResponse.stopReason === "refusal"
-								? quotaExhaustion(binding.seedReplyText)
-								: undefined;
-							if (seedQuota) {
-								throw new AntigravityAcpError("quota",
-									`Antigravity quota exceeded for ${binding.modelId}.${seedQuota.resetAt ? ` Resets at ${seedQuota.resetAt}.` : ""}`);
-							}
-						}
-						await this.modeChanges;
-						this.assertSessionEpoch(key, epoch, sessionEpoch);
-						if (binding.mode !== this.permissionMode) {
-							throw new AntigravityAcpError("protocol", "Permission mode changed before prompting; retry the turn");
-						}
-						if (seedMode && seedMode !== binding.mode) {
-							binding.expectedMode = binding.mode;
-							await binding.connection.setMode(binding.session.sessionId, binding.mode, options.signal);
-							if (this.confirmedMode(binding) !== this.permissionMode) {
-								throw new AntigravityAcpError("protocol", "Antigravity did not confirm the requested permission mode");
-							}
-						}
-					} finally {
-						binding.seeding = false;
-						binding.seedReplyText = "";
-						binding.expectedMode = binding.mode;
-					}
-					binding.contextUsed = undefined;
-					binding.inferences = 0;
+					await this.runSeedTurns(binding, parts.seedPrompts, model, key, epoch, sessionEpoch, options.signal);
 				}
 				const response = await binding.connection.prompt(
 					{ sessionId: binding.session.sessionId, prompt: parts.prompt },
@@ -863,13 +823,12 @@ export class AntigravityRuntime {
 				const usage = usageFromPrompt(response, model);
 				this.metrics.record(response, usage);
 				// agy reports exhaustion as an ordinary reply; fail it before the turn is persisted.
-				const quota = usage.totalTokens === 0 || response.stopReason === "refusal"
-					? quotaExhaustion(activeWriter.message.content.map((block) => block.type === "text" ? block.text : "").join(""))
-					: undefined;
-				if (quota) {
-					throw new AntigravityAcpError("quota",
-						`Antigravity quota exceeded for ${binding.modelId}.${quota.resetAt ? ` Resets at ${quota.resetAt}.` : ""}`);
-				}
+				this.assertNotQuotaExhausted(
+					binding,
+					response,
+					usage.totalTokens,
+					activeWriter.message.content.map((block) => block.type === "text" ? block.text : "").join(""),
+				);
 				if (binding.contextUsed !== undefined) {
 					// Pi checks input + cacheRead for silent overflow, not totalTokens. For multiple inferences,
 					// only the latest context size is known, not its cache split; metrics above keep billed totals.
@@ -895,6 +854,7 @@ export class AntigravityRuntime {
 				}
 				binding.expectedAssistantFingerprint = messageFingerprint(activeWriter.message);
 				binding.heldBack = binding.deliveredHeldBack;
+				turnCommitted = true;
 				this.persistBinding(binding);
 				switch (response.stopReason) {
 					case "cancelled":
@@ -909,10 +869,11 @@ export class AntigravityRuntime {
 			} catch (error) {
 				if ((binding.permission || binding.pendingTools.size > 0) && (binding.writer ?? writer).finished) {
 					this.commitProgress(binding, (binding.writer ?? writer).message);
+					turnCommitted = true;
 				}
 				if (isAbort(error) || binding.abortRequested) abortTurn(binding);
-				// Never leave a half-seeded fresh ACP session alive for a future fresh prompt to double-seed.
-				if (dropUncommittedSeededBinding && binding.messageCount === 0) {
+				// Never leave a half-seeded ACP session alive for a retry to double-seed or reuse stale seed state.
+				if (dropUncommittedSeededBinding && !turnCommitted) {
 					await this.dropBinding(key, binding, true);
 				} else if (isConnectionDead(binding.connection)) {
 					await this.dropBinding(key, binding);
@@ -925,9 +886,6 @@ export class AntigravityRuntime {
 				cancelPermission(binding);
 				cancelPiTools(binding, "Antigravity prompt ended before Pi returned the tool result");
 				completeTurn?.();
-				binding.seeding = false;
-				binding.seedReplyText = "";
-				binding.expectedMode = binding.mode;
 				binding.turnCompletion = undefined;
 				binding.abortRequested = false;
 				binding.writer = undefined;
@@ -941,6 +899,71 @@ export class AntigravityRuntime {
 			}
 		} finally {
 			this.releaseBusyKey(key);
+		}
+	}
+
+	private async runSeedTurns(
+		binding: Binding,
+		seedPrompts: ContentBlock[][],
+		model: AntigravityModel,
+		key: string,
+		epoch: number,
+		sessionEpoch: number,
+		signal?: AbortSignal,
+	): Promise<void> {
+		const seedMode = selectSeedPermissionMode(binding);
+		binding.seeding = true;
+		try {
+			if (seedMode && seedMode !== binding.mode) {
+				binding.expectedMode = seedMode;
+				await binding.connection.setMode(binding.session.sessionId, seedMode, signal);
+			}
+			for (const seedPrompt of seedPrompts) {
+				binding.seedReplyText = "";
+				const seedResponse = await binding.connection.prompt(
+					{ sessionId: binding.session.sessionId, prompt: seedPrompt },
+					signal,
+				);
+				if (binding.abortRequested || seedResponse.stopReason === "cancelled") throw abortError();
+				const seedUsage = usageFromPrompt(seedResponse, model);
+				this.metrics.record(seedResponse, seedUsage);
+				this.assertNotQuotaExhausted(binding, seedResponse, seedUsage.totalTokens, binding.seedReplyText);
+			}
+			await this.modeChanges;
+			this.assertSessionEpoch(key, epoch, sessionEpoch);
+			if (binding.mode !== this.permissionMode) {
+				throw new AntigravityAcpError("protocol", "Permission mode changed before prompting; retry the turn");
+			}
+			if (seedMode && seedMode !== binding.mode) {
+				binding.expectedMode = binding.mode;
+				await binding.connection.setMode(binding.session.sessionId, binding.mode, signal);
+				if (this.confirmedMode(binding) !== this.permissionMode) {
+					throw new AntigravityAcpError("protocol", "Antigravity did not confirm the requested permission mode");
+				}
+			}
+		} finally {
+			binding.seeding = false;
+			binding.seedReplyText = "";
+			binding.expectedMode = binding.mode;
+			binding.contextUsed = undefined;
+			binding.inferences = 0;
+		}
+	}
+
+	private assertNotQuotaExhausted(
+		binding: Binding,
+		response: PromptResponse,
+		totalTokens: number,
+		replyText: string,
+	): void {
+		const quota = totalTokens === 0 || response.stopReason === "refusal"
+			? quotaExhaustion(replyText)
+			: undefined;
+		if (quota) {
+			throw new AntigravityAcpError(
+				"quota",
+				`Antigravity quota exceeded for ${binding.modelId}.${quota.resetAt ? ` Resets at ${quota.resetAt}.` : ""}`,
+			);
 		}
 	}
 

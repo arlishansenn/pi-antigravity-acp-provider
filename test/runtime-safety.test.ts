@@ -1462,5 +1462,60 @@ describe("chunked cold reconstruction runtime", () => {
 		const prompts = entries().filter((entry) => entry.method === "session/prompt");
 		expect(prompts).toHaveLength(1);
 	});
+
+	it("splits an oversized warm full instruction replacement after restart into a seed turn under the 192 KB ceiling", async () => {
+		const root = fs.mkdtempSync(path.join(os.tmpdir(), "acp-warm-inst-seed-"));
+		roots.push(root);
+		const store = new AcpSessionStore(path.join(root, "sessions.json"));
+		const firstSetup = setup(undefined, "yolo", store);
+
+		const initialPrompt = "Initial rules " + "A".repeat(120_000);
+		const firstMsg = user("HELLO_INITIAL", 1);
+		const firstReply = await drain(firstSetup.runtime.stream(model, { systemPrompt: initialPrompt, messages: [firstMsg] }, { sessionId: "warm-inst-seed", apiKey: "test-key" }));
+		expect(firstReply.stopReason).toBe("stop");
+		const originalFingerprint = store.get("warm-inst-seed")?.instructionsFingerprint;
+		expect(originalFingerprint).toBeTruthy();
+
+		// Simulate Pi restart: restored binding has instructionsFingerprint but no instructionsText,
+		// so a changed system prompt emits a full replacement (~120 KB). Combined with a ~90 KB request,
+		// inline delivery would exceed agy's 192,000-byte ceiling unless split into a seed turn.
+		const restartedSetup = setup(undefined, "yolo", store);
+		const updatedPrompt = "Updated rules " + "B".repeat(120_000);
+		const largeRequest = "LARGE_WARM_REQ_" + "q".repeat(90_000);
+		const secondReply = await drain(restartedSetup.runtime.stream(model, {
+			systemPrompt: updatedPrompt,
+			messages: [firstMsg, firstReply, user(largeRequest, 2)],
+		}, { sessionId: "warm-inst-seed", apiKey: "test-key" }));
+		expect(secondReply.stopReason).toBe("stop");
+		expect(restartedSetup.entries().some((entry) => entry.method === "session/resume")).toBe(true);
+		const prompts = restartedSetup.entries().filter((entry) => entry.method === "session/prompt");
+		expect(prompts).toHaveLength(2);
+		expect(store.get("warm-inst-seed")?.instructionsFingerprint).not.toBe(originalFingerprint);
+	});
+
+	it("drops an uncommitted warm session atomically when its final turn fails after an instruction-update seed turn", async () => {
+		const root = fs.mkdtempSync(path.join(os.tmpdir(), "acp-warm-seed-rollback-"));
+		roots.push(root);
+		const store = new AcpSessionStore(path.join(root, "sessions.json"));
+		const firstSetup = setup(undefined, "yolo", store);
+
+		const firstMsg = user("START", 1);
+		const firstReply = await drain(firstSetup.runtime.stream(model, { systemPrompt: "A".repeat(120_000), messages: [firstMsg] }, { sessionId: "warm-rollback", apiKey: "test-key" }));
+		expect(firstReply.stopReason).toBe("stop");
+
+		const restartedSetup = setup("seed-final-fails-once", "yolo", store);
+		const updatedContext: Context = {
+			systemPrompt: "B".repeat(120_000),
+			messages: [firstMsg, firstReply, user("R".repeat(90_000), 2)],
+		};
+		const failed = await drain(restartedSetup.runtime.stream(model, updatedContext, { sessionId: "warm-rollback", apiKey: "test-key" }));
+		expect(failed.stopReason).toBe("error");
+		expect(store.get("warm-rollback")).toBeUndefined();
+
+		const retried = await drain(restartedSetup.runtime.stream(model, updatedContext, { sessionId: "warm-rollback", apiKey: "test-key" }));
+		expect(retried.stopReason).toBe("stop");
+		expect(restartedSetup.connections).toHaveLength(2);
+		expect(store.get("warm-rollback")?.messageCount).toBe(3);
+	});
 });
 
