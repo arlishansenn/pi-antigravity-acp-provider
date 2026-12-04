@@ -83,7 +83,7 @@ ACP v1 prompt has no independent Pi-equivalent system role. On a fresh binding, 
 }
 ```
 
-Only use it when `promptCapabilities.embeddedContext` is advertised; otherwise prepend a clearly delimited text section. Each `session/prompt` turn is budgeted at 180 KiB UTF-8 (below `agy`'s 192,000-byte decoded-text truncation threshold); when a fresh cold reconstruction or a warm full instruction replacement would exceed 180 KiB, the provider sends one side-effect-free archival seed turn (suppressing Pi output/usage, rejecting Pi MCP calls, cancelling native permissions, and temporarily downgrading permission mode to `default` when supported) before the final turn, dropping the uncommitted binding atomically if either turn fails. Never resend unchanged instructions to a warm session. When system instructions change between completed turns on a warm session, prepend an `instructions-update` embedded resource (`urn:pi:antigravity-acp:instructions-update/<uuid>`) containing a unified diff against the last delivered instructions (or a full replacement/cleared notice when no baseline is available or the diff is too large).
+Only use it when `promptCapabilities.embeddedContext` is advertised; otherwise prepend a clearly delimited text section. Each `session/prompt` turn is budgeted at 180 KiB UTF-8 (below `agy`'s 192,000-byte decoded-text truncation threshold) and enforced at the transport boundary with a 191,500-byte decoded UTF-8 wire guard (`invalid_input`); when a fresh cold reconstruction or a warm full instruction replacement would exceed 180 KiB, the provider sends one side-effect-free archival seed turn (suppressing Pi output/usage, rejecting Pi MCP calls, cancelling native permissions, and temporarily downgrading permission mode to `default` when supported) before the final turn, dropping the uncommitted binding atomically if either turn fails. Single-message cold requests between 180 KiB and 352 KiB are losslessly split across `[seedPrompt, finalPrompt]` on UTF-8 codepoint boundaries (preferring newline splits), while payloads above 352 KiB fail fast with `invalid_input`. Never resend unchanged instructions to a warm session. When system instructions change between completed turns on a warm session, prepend an `instructions-update` embedded resource (`urn:pi:antigravity-acp:instructions-update/<uuid>`) containing a unified diff against the last delivered instructions (or a full replacement/cleared notice when no baseline is available or the diff is too large).
 
 ### Pi tool results
 
@@ -227,7 +227,7 @@ Aggregate inference activity is **not** current context occupancy. Runtime metri
 - With no `usage_update`, retain the reconciled prompt usage.
 - With multiple inference updates, use the latest `usage_update.used` as context size. Set message `input` to that size and `cacheRead` to zero so Pi's silent-overflow check does not use aggregate input/cache counts. Keep aggregate output, reasoning and cost.
 - With one inference, retain the prompt's input/cache split and use `usage_update.used` as context size. Correct legacy duplicate cache reads **only when** `used === reconciledPromptTotal + cacheRead`, using the reconciled prompt total instead. ACP 1.5.0's already-correct `used` must not have cache reads subtracted again.
-- Zero-valued setup updates do not count as inferences. Context tracking resets before each ACP prompt.
+- Zero-valued setup updates do not count as inferences. Context tracking resets before each ACP prompt, while the last confirmed positive `knownContext` count is preserved across turns (and persisted in `sessions.json`) to backfill `usage.totalTokens` whenever a turn terminates in an error before a positive `usage_update` or `PromptResponse` arrives.
 
 Legacy multi-inference updates can still overestimate context because their final-inference cache split is unavailable; never subtract a whole turn's aggregate cache reads from the last inference. Regression fixtures replay the ACP 1.4.3 and 1.5.0 counters reported in [issue #80](https://github.com/zacbemis/pi-antigravity-acp-provider/issues/80#issuecomment-6936679859), checking Pi's actual estimator/output clamp and aggregate accounting. This fixture coverage is not a new live-server verification.
 
@@ -286,6 +286,9 @@ Race handling:
 | `auth` | ACP `-32000`, missing key | `/login gemini-acp`; process can be replaced |
 | `model` | unsupported model id | refresh models/select available model |
 | `rate_limit` | 429 | retry later; no automatic account rotation |
+| `transient` | ACP `-32603` TLS `EOF`, 5xx, `UNAVAILABLE`, `DEADLINE_EXCEEDED` | retryable `Antigravity upstream transport error`; kill affected process |
+| `context_overflow` | ACP `-32603` input token count exceeds max | non-retryable overflow wording recognized by Pi compaction |
+| `invalid_input` | prompt exceeds 352 KiB / 191,500 B wire guard | fail fast before sending to `agy` |
 | `protocol` | malformed JSON/response | show versions; kill process; file bug |
 | `startup` | entry missing/early exit | reinstall/doctor; no PATH advice by default |
 | `timeout` | handshake/prompt idle | cancel then kill; include phase |

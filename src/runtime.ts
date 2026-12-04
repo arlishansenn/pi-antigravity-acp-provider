@@ -53,7 +53,7 @@ import {
 } from "./mcp/bridge.js";
 import type { PermissionMode, ToolActivityMode } from "./config.js";
 import { resolveAcpModelId } from "./models.js";
-import { type PromptParts, buildPromptParts, currentSystemInstructions, renderHistoryMessage } from "./stream/context.js";
+import { type PromptParts, assertLatestTurnFitsAgent, buildPromptParts, currentSystemInstructions, renderHistoryMessage } from "./stream/context.js";
 import { formatInstructionUpdate } from "./stream/instructions-diff.js";
 import { PiEventWriter } from "./stream/pi-events.js";
 import { usageFromPrompt } from "./stream/usage.js";
@@ -88,6 +88,7 @@ interface ResumeState {
 	instructionsText?: string | undefined;
 	expectedAssistantFingerprint?: string | undefined;
 	heldBack?: string[] | undefined;
+	knownContext?: number | undefined;
 }
 
 interface Binding {
@@ -98,6 +99,7 @@ interface Binding {
 	session: AcpNewSessionResponse;
 	mode: PermissionMode;
 	expectedMode: PermissionMode;
+	denyNativeTools: boolean;
 	seeding: boolean;
 	seedReplyText: string;
 	instructionsFingerprint: string | undefined;
@@ -118,6 +120,7 @@ interface Binding {
 	pendingTools: Map<string, PendingPiTool>;
 	/** Latest `usage_update.used` and the inference count of the running ACP prompt. */
 	contextUsed: number | undefined;
+	knownContext: number | undefined;
 	inferences: number;
 	toolBatchTimer: ReturnType<typeof setTimeout> | undefined;
 	bridge: PiMcpBridge | undefined;
@@ -237,6 +240,7 @@ export class AntigravityRuntime {
 		// ACP has no mid-conversation system-message API. Collapse Pi's prompt/tool
 		// deltas to resolve active instructions and tools without invalidating warm history.
 		try {
+			const explicitNoTools = Array.isArray(context.tools) && context.tools.length === 0;
 			const transcript = collapseSystemMessages(normalizeContext(context));
 			const resolvedContext: Context = {
 				messages: transcript.messages,
@@ -244,7 +248,8 @@ export class AntigravityRuntime {
 				tools: getCurrentTools(transcript.messages),
 			};
 			currentSystemInstructions(resolvedContext);
-			void this.runQueued(model, resolvedContext, options, writer)
+			assertLatestTurnFitsAgent(resolvedContext, this.maxReconstructionTurns, this.maxPromptBytes);
+			void this.runQueued(model, resolvedContext, options, writer, explicitNoTools)
 				.then(() => {
 					if (!writer.finished) {
 						writer.fail(
@@ -578,14 +583,16 @@ export class AntigravityRuntime {
 		context: Context,
 		options: SimpleStreamOptions,
 		writer: PiEventWriter,
+		explicitNoTools = false,
 	): Promise<void> {
 		this.assertActive();
 		const epoch = this.bindingEpoch;
 		// One-off requests (e.g. compaction summaries) never keep or save a session.
 		const persistent = Boolean(options.sessionId) && options.cacheRetention !== "none";
+		const continuationKey = persistent ? undefined : this.findContinuationKey(context);
 		const key = persistent
 			? `sid:${options.sessionId}`
-			: (this.findContinuationKey(context) ?? `ephemeral:${crypto.randomUUID()}`);
+			: (continuationKey ?? `ephemeral:${crypto.randomUUID()}`);
 		const sessionEpoch = this.sessionEpoch(key);
 		this.retainBusyKey(key);
 		try {
@@ -593,23 +600,27 @@ export class AntigravityRuntime {
 			await this.modeChanges;
 			this.assertSessionEpoch(key, epoch, sessionEpoch);
 			const tools = context.tools ?? [];
+			const denyNativeTools = explicitNoTools || (!options.sessionId && !continuationKey && tools.length === 0);
 			const acpModelId = resolveAcpModelId(model, options.reasoning);
-			let binding = await this.getBinding(key, model, acpModelId, options.apiKey, writer, tools, options.signal);
+			let binding = await this.getBinding(key, model, acpModelId, options.apiKey, writer, tools, options.signal, undefined, denyNativeTools);
 			await this.modeChanges;
 			this.assertSessionEpoch(key, epoch, sessionEpoch);
 			// Check before continuation early returns; tool changes between completed turns
 			// are handled inside the per-key queue so the warm session can be resumed.
 			const toolsChanged = binding.toolFingerprint !== piToolFingerprint(tools);
-			if (binding.mode !== this.permissionMode || this.confirmedMode(binding) !== this.permissionMode ||
+			const targetMode = this.desiredBindingMode(binding, denyNativeTools);
+			if (binding.denyNativeTools !== denyNativeTools || binding.mode !== targetMode || this.confirmedMode(binding) !== targetMode ||
 				(toolsChanged && binding.turnCompletion !== undefined)) {
 				await this.invalidateBinding(binding);
 				this.assertSessionEpoch(key, epoch, sessionEpoch);
-				binding = await this.getBinding(key, model, acpModelId, options.apiKey, writer, tools, options.signal);
+				binding = await this.getBinding(key, model, acpModelId, options.apiKey, writer, tools, options.signal, undefined, denyNativeTools);
 			} else if (isConnectionDead(binding.connection)) {
 				await this.dropBinding(key, binding, false);
 				this.assertSessionEpoch(key, epoch, sessionEpoch);
-				binding = await this.getBinding(key, model, acpModelId, options.apiKey, writer, tools, options.signal);
+				binding = await this.getBinding(key, model, acpModelId, options.apiKey, writer, tools, options.signal, undefined, denyNativeTools);
 			}
+
+			binding.knownContext ??= lastHistoryContextTokens(context.messages, model);
 
 			// Permission and Pi tool results resume the still-running ACP prompt rather than
 			// starting a second Antigravity turn. One inference can raise a pi-bridge call and a
@@ -630,7 +641,7 @@ export class AntigravityRuntime {
 					cancelPiTools(binding, "Pi continued without returning every requested tool result");
 					await this.dropBinding(key, binding);
 					this.assertSessionEpoch(key, epoch, sessionEpoch);
-					binding = await this.getBinding(key, model, acpModelId, options.apiKey, writer, tools, options.signal);
+					binding = await this.getBinding(key, model, acpModelId, options.apiKey, writer, tools, options.signal, undefined, denyNativeTools);
 				} else {
 					binding.writer = writer;
 					this.touchBinding(binding);
@@ -712,18 +723,20 @@ export class AntigravityRuntime {
 				await this.modeChanges;
 				this.assertSessionEpoch(key, epoch, sessionEpoch);
 				// A queued caller may hold an obsolete binding after shutdown/mode changes.
-				binding = await this.getBinding(key, model, acpModelId, options.apiKey, writer, tools, options.signal);
+				binding = await this.getBinding(key, model, acpModelId, options.apiKey, writer, tools, options.signal, undefined, denyNativeTools);
 				const conversation = conversationMessages(context.messages);
+				const queuedTargetMode = this.desiredBindingMode(binding, denyNativeTools);
 				const needsReset =
 					binding.needsReconstruction ||
-					binding.mode !== this.permissionMode ||
-					this.confirmedMode(binding) !== this.permissionMode ||
+					binding.denyNativeTools !== denyNativeTools ||
+					binding.mode !== queuedTargetMode ||
+					this.confirmedMode(binding) !== queuedTargetMode ||
 					conversation.length < binding.messageCount ||
 					messagesFingerprint(conversation.slice(0, binding.messageCount)) !== binding.historyFingerprint;
 				if (needsReset) {
 					await this.dropBinding(key, binding, true);
 					this.assertSessionEpoch(key, epoch, sessionEpoch);
-					binding = await this.getBinding(key, model, acpModelId, options.apiKey, writer, tools, options.signal);
+					binding = await this.getBinding(key, model, acpModelId, options.apiKey, writer, tools, options.signal, undefined, denyNativeTools);
 				} else if (binding.toolFingerprint !== piToolFingerprint(tools)) {
 					// MCP server bindings are established at session open/resume time.
 					// Reattach the existing ACP session with the updated PiMcpBridge; fall back to newSession if unsupported.
@@ -736,11 +749,13 @@ export class AntigravityRuntime {
 						instructionsText: binding.instructionsText,
 						expectedAssistantFingerprint: binding.expectedAssistantFingerprint,
 						heldBack: binding.heldBack,
+						knownContext: binding.knownContext,
 					} : undefined;
 					await this.dropBinding(key, binding, false);
 					this.assertSessionEpoch(key, epoch, sessionEpoch);
-					binding = await this.getBinding(key, model, acpModelId, options.apiKey, writer, tools, options.signal, resumeState);
+					binding = await this.getBinding(key, model, acpModelId, options.apiKey, writer, tools, options.signal, resumeState, denyNativeTools);
 				}
+				binding.knownContext ??= lastHistoryContextTokens(context.messages, model);
 				binding.writer = writer;
 				if (binding.modelId !== acpModelId) {
 					try {
@@ -783,7 +798,8 @@ export class AntigravityRuntime {
 				);
 				await this.modeChanges;
 				this.assertSessionEpoch(key, epoch, sessionEpoch);
-				if (binding.mode !== this.permissionMode || this.confirmedMode(binding) !== this.permissionMode) {
+				const prePromptMode = this.desiredBindingMode(binding, denyNativeTools);
+				if (binding.mode !== prePromptMode || this.confirmedMode(binding) !== prePromptMode) {
 					await this.invalidateBinding(binding);
 					throw new AntigravityAcpError("protocol", "Permission mode changed before prompting; retry the turn");
 				}
@@ -845,6 +861,9 @@ export class AntigravityRuntime {
 						totalTokens: contextUsed,
 					};
 				} else activeWriter.message.usage = usage;
+				if (activeWriter.message.usage.totalTokens > 0) {
+					binding.knownContext = activeWriter.message.usage.totalTokens;
+				}
 				activeWriter.message.rawStopReason = response.stopReason;
 				binding.messageCount = binding.deliveredCount;
 				binding.historyFingerprint = binding.deliveredFingerprint;
@@ -861,10 +880,10 @@ export class AntigravityRuntime {
 						throw abortError();
 					case "max_tokens":
 					case "max_turn_requests":
-						activeWriter.done("length");
+						endSlice(binding, activeWriter, "length");
 						break;
 					default:
-						activeWriter.done("stop");
+						endSlice(binding, activeWriter, "stop");
 				}
 			} catch (error) {
 				if ((binding.permission || binding.pendingTools.size > 0) && (binding.writer ?? writer).finished) {
@@ -931,13 +950,14 @@ export class AntigravityRuntime {
 			}
 			await this.modeChanges;
 			this.assertSessionEpoch(key, epoch, sessionEpoch);
-			if (binding.mode !== this.permissionMode) {
+			const targetMode = this.desiredBindingMode(binding, binding.denyNativeTools);
+			if (binding.mode !== targetMode) {
 				throw new AntigravityAcpError("protocol", "Permission mode changed before prompting; retry the turn");
 			}
 			if (seedMode && seedMode !== binding.mode) {
 				binding.expectedMode = binding.mode;
 				await binding.connection.setMode(binding.session.sessionId, binding.mode, signal);
-				if (this.confirmedMode(binding) !== this.permissionMode) {
+				if (this.confirmedMode(binding) !== targetMode) {
 					throw new AntigravityAcpError("protocol", "Antigravity did not confirm the requested permission mode");
 				}
 			}
@@ -1019,6 +1039,7 @@ export class AntigravityRuntime {
 		tools: Context["tools"],
 		signal?: AbortSignal,
 		resumeState?: ResumeState,
+		denyNativeTools = false,
 	): Promise<Binding> {
 		for (;;) {
 			this.assertActive();
@@ -1035,7 +1056,7 @@ export class AntigravityRuntime {
 		created = (async () => {
 			await this.evictForCapacity();
 			this.assertActive();
-			return this.createBinding(key, model, acpModelId, apiKey, writer, tools ?? [], created, signal, resumeState);
+			return this.createBinding(key, model, acpModelId, apiKey, writer, tools ?? [], created, signal, resumeState, denyNativeTools);
 		})().catch((error) => {
 			if (this.bindings.get(key) === created) this.bindings.delete(key);
 			throw error;
@@ -1054,6 +1075,7 @@ export class AntigravityRuntime {
 		entryPromise: Promise<Binding>,
 		signal?: AbortSignal,
 		resumeState?: ResumeState,
+		denyNativeTools = false,
 	): Promise<Binding> {
 		const cwd = process.cwd();
 		let binding: Binding | undefined;
@@ -1113,7 +1135,10 @@ export class AntigravityRuntime {
 			}
 			session ??= await connection.newSession(cwd, signal, mcpServers);
 			this.assertSessionEpoch(key, epoch, sessionEpoch);
-			const mode = this.permissionMode;
+			const configuredMode = this.permissionMode;
+			const mode = denyNativeTools && configuredMode !== "default" && supportsMode(session, "default")
+				? "default"
+				: configuredMode;
 			if (!supportsMode(session, mode)) {
 				if (piSessionId) this.sessionStore?.remove(piSessionId);
 				throw new AntigravityAcpError("protocol", `Antigravity ${restored ? "restored" : "new"} session did not advertise permission mode '${mode}'; refusing to prompt`);
@@ -1125,7 +1150,7 @@ export class AntigravityRuntime {
 			const currentModel = sessionModels(session)?.currentModelId;
 			if (currentModel !== acpModelId) await connection.setModel(session.sessionId, acpModelId, signal);
 			this.assertSessionEpoch(key, epoch, sessionEpoch);
-			if (mode !== this.permissionMode) throw new AntigravityAcpError("protocol", "Permission mode changed during session setup; retry the turn");
+			if (configuredMode !== this.permissionMode) throw new AntigravityAcpError("protocol", "Permission mode changed during session setup; retry the turn");
 			const createdBinding: Binding = {
 				key,
 				cwd,
@@ -1134,6 +1159,7 @@ export class AntigravityRuntime {
 				session,
 				mode,
 				expectedMode: mode,
+				denyNativeTools,
 				seeding: false,
 				seedReplyText: "",
 				instructionsFingerprint: restored && saved ? saved.instructionsFingerprint : undefined,
@@ -1153,6 +1179,7 @@ export class AntigravityRuntime {
 				permission: undefined,
 				pendingTools: new Map(),
 				contextUsed: undefined,
+				knownContext: restored ? (resumeState?.knownContext ?? saved?.knownContext) : undefined,
 				inferences: 0,
 				toolBatchTimer: undefined,
 				bridge,
@@ -1215,6 +1242,7 @@ export class AntigravityRuntime {
 				? { expectedAssistantFingerprint: binding.expectedAssistantFingerprint }
 				: {}),
 			...(binding.heldBack.length > 0 ? { heldBack: binding.heldBack } : {}),
+			...(binding.knownContext !== undefined ? { knownContext: binding.knownContext } : {}),
 			lastActive: Date.now(),
 		});
 	}
@@ -1224,13 +1252,23 @@ export class AntigravityRuntime {
 		invocation: PiToolInvocation,
 	): Promise<CallToolResult> {
 		const batchWriter = binding?.writer;
-		if (!binding || binding.seeding || !batchWriter || batchWriter.finished || binding.permission || binding.abortRequested) {
+		if (
+			!binding ||
+			binding.seeding ||
+			binding.denyNativeTools ||
+			!batchWriter ||
+			batchWriter.finished ||
+			binding.permission ||
+			binding.abortRequested
+		) {
 			return Promise.resolve({
 				content: [{
 					type: "text",
 					text: binding?.seeding
 						? "History restoration in progress; do not call tools. Reply with ACK."
-						: "Pi cannot accept this tool call in the current turn",
+						: binding?.denyNativeTools
+							? "Tools are disabled for this request; answer directly without calling tools."
+							: "Pi cannot accept this tool call in the current turn",
 				}],
 				isError: true,
 			});
@@ -1247,7 +1285,7 @@ export class AntigravityRuntime {
 				if (binding.toolBatchTimer) clearTimeout(binding.toolBatchTimer);
 				const batchTimer = setTimeout(() => {
 					if (binding.toolBatchTimer === batchTimer) binding.toolBatchTimer = undefined;
-					batchWriter.done("toolUse");
+					endSlice(binding, batchWriter, "toolUse");
 				}, TOOL_BATCH_MS);
 				binding.toolBatchTimer = batchTimer;
 				binding.toolBatchTimer.unref();
@@ -1263,7 +1301,16 @@ export class AntigravityRuntime {
 		binding: Binding | undefined,
 		request: RequestPermissionRequest,
 	): Promise<RequestPermissionResponse> {
-		if (!binding || binding.seeding || !binding.writer || binding.writer.finished || binding.permission || binding.abortRequested || request.sessionId !== binding.session.sessionId) {
+		if (
+			!binding ||
+			binding.seeding ||
+			binding.denyNativeTools ||
+			!binding.writer ||
+			binding.writer.finished ||
+			binding.permission ||
+			binding.abortRequested ||
+			request.sessionId !== binding.session.sessionId
+		) {
 			return Promise.resolve({ outcome: { outcome: "cancelled" } });
 		}
 		const id = crypto.randomUUID();
@@ -1280,7 +1327,7 @@ export class AntigravityRuntime {
 				// This ends the slice, including any Pi tool calls still in the batching window.
 				if (binding.toolBatchTimer) clearTimeout(binding.toolBatchTimer);
 				binding.toolBatchTimer = undefined;
-				binding.writer?.done("toolUse");
+				if (binding.writer) endSlice(binding, binding.writer, "toolUse");
 			} catch {
 				clearTimeout(timer);
 				if (binding.permission?.id === id) binding.permission = undefined;
@@ -1291,7 +1338,7 @@ export class AntigravityRuntime {
 
 	private consumeUpdate(binding: Binding | undefined, notification: SessionNotification): void {
 		if (!binding || notification.sessionId !== binding.session.sessionId) return;
-		const expectedMode = binding.seeding ? binding.expectedMode : this.permissionMode;
+		const expectedMode = binding.seeding ? binding.expectedMode : this.desiredBindingMode(binding, binding.denyNativeTools);
 		if ((notification.update.sessionUpdate === "config_option_update" || notification.update.sessionUpdate === "current_mode_update") &&
 			this.confirmedMode(binding) !== expectedMode) {
 			binding.writer?.fail(new AntigravityAcpError("protocol", "Antigravity changed the permission mode unexpectedly; session closed"), false);
@@ -1319,6 +1366,7 @@ export class AntigravityRuntime {
 				}
 			} else if (activity.type === "usage") {
 				binding.contextUsed = activity.used;
+				if (activity.used > 0) binding.knownContext = activity.used;
 				binding.inferences += 1;
 				if (!binding.writer.finished) binding.writer.message.usage.totalTokens = activity.used;
 			}
@@ -1401,6 +1449,12 @@ export class AntigravityRuntime {
 
 	private confirmedMode(binding: Binding): string | undefined {
 		return sessionModes(binding.connection.getSessionState(binding.session.sessionId))?.currentModeId;
+	}
+
+	private desiredBindingMode(binding: Binding, denyNativeTools = binding.denyNativeTools): PermissionMode {
+		if (!denyNativeTools || this.permissionMode === "default") return this.permissionMode;
+		const state = binding.connection.getSessionState(binding.session.sessionId) ?? binding.session;
+		return supportsMode(state, "default") ? "default" : this.permissionMode;
 	}
 
 	private async invalidateBinding(binding: Binding): Promise<void> {
@@ -1487,6 +1541,33 @@ function adaptBlocksToCapabilities(blocks: ContentBlock[], initialize: Initializ
 		output.push(block);
 	}
 	return output;
+}
+
+function lastHistoryContextTokens(messages: Context["messages"], model: AntigravityModel): number | undefined {
+	for (let index = messages.length - 1; index >= 0; index--) {
+		const message = messages[index];
+		if (
+			!message ||
+			message.role !== "assistant" ||
+			message.stopReason === "error" ||
+			message.stopReason === "aborted" ||
+			(message.api !== model.api && message.provider !== model.provider)
+		) {
+			continue;
+		}
+		const usage = message.usage;
+		if (!usage) continue;
+		const tokens = usage.totalTokens || usage.input + usage.output + usage.cacheRead + usage.cacheWrite;
+		if (tokens > 0) return tokens;
+	}
+	return undefined;
+}
+
+function endSlice(binding: Binding, writer: PiEventWriter, reason: "stop" | "length" | "toolUse"): void {
+	if (!writer.finished && writer.message.usage.totalTokens === 0 && binding.knownContext !== undefined) {
+		writer.message.usage.totalTokens = binding.knownContext;
+	}
+	writer.done(reason);
 }
 
 function adaptPromptToCapabilities(parts: PromptParts, initialize: InitializeResponse): PromptParts {
