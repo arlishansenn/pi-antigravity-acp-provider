@@ -13,6 +13,7 @@ export interface SavedSessionRecord {
 	instructionsFingerprint?: string;
 	expectedAssistantFingerprint?: string;
 	heldBack?: string[];
+	knownContext?: number;
 	lastActive: number;
 }
 
@@ -87,6 +88,8 @@ function validRecord(value: unknown): value is SavedSessionRecord {
 			typeof record.expectedAssistantFingerprint === "string") &&
 		(record.heldBack === undefined ||
 			(Array.isArray(record.heldBack) && record.heldBack.every((item) => typeof item === "string"))) &&
+		(record.knownContext === undefined ||
+			(Number.isSafeInteger(record.knownContext) && (record.knownContext ?? 0) > 0)) &&
 		typeof record.lastActive === "number" &&
 		Number.isFinite(record.lastActive)
 	);

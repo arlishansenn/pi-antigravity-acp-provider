@@ -1,7 +1,7 @@
 import type { Provider } from "@earendil-works/pi-ai";
 
+import { BUILD_FINGERPRINT } from "./build-fingerprint.js";
 import { loadConfig } from "./config.js";
-import { PACKAGE_VERSION } from "./constants.js";
 import { createAntigravityProvider } from "./provider.js";
 import { AntigravityRuntime, type AntigravityConnectionFactory } from "./runtime.js";
 
@@ -16,16 +16,16 @@ export interface SharedRuntime {
 const KEY = Symbol.for("pi-antigravity-acp:runtime");
 const slots = globalThis as unknown as Record<symbol, SharedRuntime | undefined>;
 
-export function acquireSharedRuntime(connectionFactory?: AntigravityConnectionFactory): SharedRuntime {
+export function acquireSharedRuntime(connectionFactory?: AntigravityConnectionFactory, build = BUILD_FINGERPRINT): SharedRuntime {
 	let shared = slots[KEY];
-	if (shared?.version !== PACKAGE_VERSION) {
-		// A different package version never shares; an unreferenced old stack would otherwise leak.
+	if (shared?.version !== build) {
+		// A different build never shares; an unreferenced old stack would otherwise leak.
 		if (shared && shared.refs === 0) void shared.runtime.close();
 		const config = loadConfig();
 		const runtime = new AntigravityRuntime(connectionFactory, config.permissions, undefined, {
 			toolActivityMode: config.toolActivity,
 		});
-		shared = { runtime, provider: createAntigravityProvider(runtime).provider, refs: 0, version: PACKAGE_VERSION };
+		shared = { runtime, provider: createAntigravityProvider(runtime).provider, refs: 0, version: build };
 		slots[KEY] = shared;
 	}
 	shared.refs += 1;

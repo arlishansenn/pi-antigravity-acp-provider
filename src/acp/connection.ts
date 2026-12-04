@@ -25,6 +25,7 @@ import {
 	redactTail,
 } from "./errors.js";
 import { AntigravityProcess, type AntigravityProcessOptions } from "./process.js";
+import { assertPromptFitsAgent } from "./prompt-limit.js";
 import { PromptWatchdog } from "./prompt-watchdog.js";
 import {
 	isGenericQuotaDiagnostic,
@@ -307,6 +308,7 @@ export class AntigravityAcpConnection {
 
 	async prompt(request: PromptRequest, signal?: AbortSignal): Promise<PromptResponse> {
 		if (signal?.aborted) throw abortError();
+		assertPromptFitsAgent(request.prompt);
 		const pending = this.withProgressWatchdog(request);
 		if (!signal) return pending;
 
@@ -518,7 +520,9 @@ function classifyError(error: unknown): Error {
 				cause: error,
 			});
 		}
-		return new AntigravityAcpError("protocol", `Antigravity ACP error ${structured.code}: ${message}`, {
+		const failure = classifyFailure(message);
+		const transient = failure?.piRetryable === true && failure.layer !== "user";
+		return new AntigravityAcpError(transient ? "model" : "protocol", `Antigravity ACP error ${structured.code}: ${message}`, {
 			cause: error,
 		});
 	}

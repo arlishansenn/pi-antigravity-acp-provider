@@ -373,7 +373,9 @@ for await (const line of rl) {
 			bridgePromptId = id;
 			finishBeforePiResult(id);
 			const reportUsage = text.includes("usage");
+			const deferredContext = text.includes("deferred-context");
 			if (reportUsage) { usageUpdate(0); usageUpdate(1000); }
+			if (deferredContext) setTimeout(() => usageUpdate(2500), 300);
 			const toolName = /bridge tool (\S+)/u.exec(text)?.[1] ?? "pi_echo";
 			const invocation = text.includes("parallel")
 				? Promise.all([
@@ -398,6 +400,7 @@ for await (const line of rl) {
 				if (bridgePromptId !== id) return;
 				bridgePromptId = undefined;
 				if (reportUsage) usageUpdate(1800);
+				if (deferredContext) usageUpdate(2700);
 				send({
 					jsonrpc: "2.0",
 					method: "session/update",
@@ -515,6 +518,10 @@ for await (const line of rl) {
 			for (const used of capture.updates) usageUpdate(used);
 			notify({ sessionUpdate: "agent_message_chunk", content: { type: "text", text: "Hello" } });
 			send({ jsonrpc: "2.0", id, result: { stopReason: "end_turn", usage: capture.usage } });
+			continue;
+		}
+		if (text.startsWith("rpc-error ")) {
+			send({ jsonrpc: "2.0", id, error: { code: -32603, message: text.slice("rpc-error ".length) } });
 			continue;
 		}
 		if (text === "usage overflow error") {
