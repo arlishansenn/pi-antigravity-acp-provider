@@ -247,8 +247,14 @@ export class AntigravityRuntime {
 				systemPrompt: getCurrentSystemPrompt(transcript.messages),
 				tools: getCurrentTools(transcript.messages),
 			};
+			const allowSummarizationElision = options.cacheRetention === "none";
 			currentSystemInstructions(resolvedContext);
-			assertLatestTurnFitsAgent(resolvedContext, this.maxReconstructionTurns, this.maxPromptBytes);
+			assertLatestTurnFitsAgent(
+				resolvedContext,
+				this.maxReconstructionTurns,
+				this.maxPromptBytes,
+				allowSummarizationElision,
+			);
 			void this.runQueued(model, resolvedContext, options, writer, explicitNoTools)
 				.then(() => {
 					if (!writer.finished) {
@@ -793,6 +799,7 @@ export class AntigravityRuntime {
 					buildPromptParts(context, fresh, unseenStart, heldBack, instructionUpdate, {
 						maxReconstructionTurns: this.maxReconstructionTurns,
 						...(this.maxPromptBytes !== undefined ? { maxPromptBytes: this.maxPromptBytes } : {}),
+						allowSummarizationElision: options.cacheRetention === "none",
 					}),
 					binding.initialize,
 				);

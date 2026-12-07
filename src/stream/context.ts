@@ -16,6 +16,12 @@ const MIN_SEED_HISTORY_BYTES = 2 * 1024;
 const ANCHOR_MAX_BYTES = 8 * 1024;
 const ANCHOR_MIN_BUDGET_BYTES = 16 * 1024;
 const ANCHOR_BUDGET_RATIO = 0.15;
+const SUMMARIZATION_HEAD_MAX_BYTES = 48 * 1024;
+const SUMMARIZATION_MIN_BODY_BYTES = 1024;
+const SUMMARIZATION_ENVELOPES = [
+	{ prefix: "<conversation>\n", closeTag: "\n</conversation>\n\n" },
+	{ prefix: "# Conversation\n", closeTag: "\n\n# Instructions\n" },
+] as const;
 const ENTRY_SEPARATOR = "\n\n";
 const SECTION_SEPARATOR = "\n\n---\n\n";
 const TRUNCATED_MARKER = "[truncated older context]";
@@ -76,6 +82,7 @@ export function currentSystemInstructions(context: Context): string {
 export interface PromptBudgetOptions {
 	maxPromptBytes?: number;
 	maxReconstructionTurns?: number;
+	allowSummarizationElision?: boolean;
 }
 
 export interface PromptParts {
@@ -113,6 +120,7 @@ export function assertLatestTurnFitsAgent(
 	context: Context,
 	maxReconstructionTurns = DEFAULT_MAX_RECONSTRUCTION_TURNS,
 	maxPromptBytes = MAX_PROMPT_BYTES,
+	allowSummarizationElision = false,
 ): void {
 	const latest = context.messages.at(-1);
 	if (latest?.role !== "user") return;
@@ -124,12 +132,14 @@ export function assertLatestTurnFitsAgent(
 	}
 	const bytes = promptTextBytes(blocks);
 	const maxChunked = Math.min(MAX_CHUNKED_REQUEST_BYTES, 2 * Math.min(maxPromptBytes, AGY_PROMPT_BYTE_LIMIT));
-	if (bytes > maxChunked) {
-		throw new AntigravityAcpError(
-			"invalid_input",
-			`Antigravity user request is ${bytes} UTF-8 bytes, exceeding the 2-turn lossless ceiling of ${maxChunked} bytes`,
-		);
+	if (bytes <= maxChunked) return;
+	if (allowSummarizationElision && isSingleUserRequestContext(context) && canElideSummarizationRequest(context, blocks, maxPromptBytes)) {
+		return;
 	}
+	throw new AntigravityAcpError(
+		"invalid_input",
+		`Antigravity user request is ${bytes} UTF-8 bytes, exceeding the 2-turn lossless ceiling of ${maxChunked} bytes`,
+	);
 }
 
 export function buildPromptParts(
@@ -156,10 +166,21 @@ export function buildPromptParts(
 	const pinStart = hasTrailingResults ? latestIndex + 1 : historyEnd;
 	const maxPromptBytes = budget?.maxPromptBytes ?? MAX_PROMPT_BYTES;
 	const maxTurns = clampTurns(budget?.maxReconstructionTurns ?? DEFAULT_MAX_RECONSTRUCTION_TURNS);
+	const allowSummarizationElision = budget?.allowSummarizationElision === true;
 	const request = buildRequestBlocks(latest);
 
 	const parts = fresh
-		? buildFreshPromptParts(context, historyEnd, latestIndex, pinStart, hasTrailingResults, request, maxPromptBytes, maxTurns)
+		? buildFreshPromptParts(
+			context,
+			historyEnd,
+			latestIndex,
+			pinStart,
+			hasTrailingResults,
+			request,
+			maxPromptBytes,
+			maxTurns,
+			allowSummarizationElision,
+		)
 		: buildWarmPromptParts(
 			context,
 			historyEnd,
@@ -290,6 +311,7 @@ function buildFreshPromptParts(
 	request: ContentBlock[],
 	maxPromptBytes: number,
 	maxTurns: number,
+	allowSummarizationElision: boolean,
 ): PromptParts {
 	const instructions = currentSystemInstructions(context);
 	const instSection = instructions ? `# Pi session instructions\n\n${instructions}` : "";
@@ -331,32 +353,29 @@ function buildFreshPromptParts(
 				};
 			}
 		}
-		return buildTwoTurnChunkedRequestPlan(instSection, requestLabel, request, maxPromptBytes, context.messages.length);
+		return buildTwoTurnChunkedRequestPlan(
+			instSection,
+			requestLabel,
+			request,
+			maxPromptBytes,
+			context.messages.length,
+			allowSummarizationElision,
+		);
 	}
 
 	return buildTwoTurnColdPlan(instSection, entries, hasTrailingResults, request, requestTextBytes, maxPromptBytes, context.messages.length);
 }
 
-function buildTwoTurnChunkedRequestPlan(
-	instSection: string,
-	requestLabel: string,
-	request: ContentBlock[],
-	maxPromptBytes: number,
-	messageCount: number,
-): PromptParts {
-	const turnCap = Math.min(maxPromptBytes, AGY_PROMPT_BYTE_LIMIT);
-	const textParts: string[] = [];
-	const images: ContentBlock[] = [];
-	for (const block of request) {
-		if (block.type === "text") textParts.push(block.text);
-		else if (block.type === "image") images.push(block);
-	}
-	const fullText = textParts.join("\n");
-	const totalBytes = utf8Bytes(fullText);
-	if (totalBytes === 0) {
-		throw new AntigravityAcpError("invalid_input", "User message exceeds Antigravity single-turn byte budget");
-	}
+interface TwoTurnChunkedBudget {
+	part1Heading: string;
+	part2Heading: string;
+	seedBudget: number;
+	finalBudget: number;
+	maxCombined: number;
+}
 
+function twoTurnChunkedBudget(instSection: string, requestLabel: string, maxPromptBytes: number): TwoTurnChunkedBudget {
+	const turnCap = Math.min(maxPromptBytes, AGY_PROMPT_BYTE_LIMIT);
 	const part1Heading = "# Current Pi user request (part 1 of 2)\n\n";
 	const part2Heading = `${requestLabel} (part 2 of 2 — combine with part 1 of 2 stored in the previous turn)\n\n`;
 	const instOverhead = instSection ? utf8Bytes(instSection) + utf8Bytes(SECTION_SEPARATOR) : 0;
@@ -366,6 +385,114 @@ function buildTwoTurnChunkedRequestPlan(
 	const seedBudget = Math.max(0, turnCap - seedOverhead);
 	const finalBudget = Math.max(0, turnCap - finalOverhead);
 	const maxCombined = Math.min(MAX_CHUNKED_REQUEST_BYTES, seedBudget + finalBudget);
+	return { part1Heading, part2Heading, seedBudget, finalBudget, maxCombined };
+}
+
+function isSingleUserRequestContext(context: Context): boolean {
+	return context.messages.filter((message) => message.role !== "system").length === 1;
+}
+
+function canElideSummarizationRequest(context: Context, blocks: ContentBlock[], maxPromptBytes: number): boolean {
+	if (blocks.length === 0 || !blocks.every((block) => block.type === "text")) return false;
+	const instructions = currentSystemInstructions(context);
+	const instSection = instructions ? `# Pi session instructions\n\n${instructions}` : "";
+	const { seedBudget, finalBudget, maxCombined } = twoTurnChunkedBudget(instSection, REQUEST_HEADING, maxPromptBytes);
+	if (seedBudget <= 0 || finalBudget <= 0) return false;
+	const fullText = blocks.map((block) => block.text).join("\n");
+	return elideSummarizationEnvelope(fullText, maxCombined) !== undefined;
+}
+
+function summarizationOmissionMarker(omittedBytes: number): string {
+	return `\n\n[... ${omittedBytes} UTF-8 bytes of middle conversation omitted to fit Antigravity ACP 2-turn prompt budget ...]\n\n`;
+}
+
+function snapHeadBoundary(text: string): string {
+	const minLen = Math.floor(text.length * 0.5);
+	const doubleBreak = text.lastIndexOf("\n\n");
+	if (doubleBreak >= minLen) return text.slice(0, doubleBreak);
+	const lineBreak = text.lastIndexOf("\n");
+	if (lineBreak >= minLen) return text.slice(0, lineBreak);
+	return text;
+}
+
+function snapTailBoundary(text: string): string {
+	const maxDrop = Math.floor(text.length * 0.5);
+	const doubleBreak = text.indexOf("\n\n");
+	if (doubleBreak >= 0 && doubleBreak + 2 <= maxDrop) return text.slice(doubleBreak + 2);
+	const lineBreak = text.indexOf("\n");
+	if (lineBreak >= 0 && lineBreak + 1 <= maxDrop) return text.slice(lineBreak + 1);
+	return text;
+}
+
+function elideSummarizationEnvelope(text: string, maxBytes: number): string | undefined {
+	const safeMaxBytes = maxBytes - 4;
+	if (safeMaxBytes <= 0) return undefined;
+	if (utf8Bytes(text) <= safeMaxBytes) return text;
+	let matched: { prefix: string; body: string; suffix: string } | undefined;
+	for (const { prefix, closeTag } of SUMMARIZATION_ENVELOPES) {
+		if (!text.startsWith(prefix)) continue;
+		const closeIndex = text.lastIndexOf(closeTag);
+		if (closeIndex < prefix.length) continue;
+		matched = {
+			prefix,
+			body: text.slice(prefix.length, closeIndex),
+			suffix: text.slice(closeIndex),
+		};
+		break;
+	}
+	if (!matched) return undefined;
+	const bodyBytes = utf8Bytes(matched.body);
+	const fixedBytes = utf8Bytes(matched.prefix) + utf8Bytes(matched.suffix);
+	const maxMarkerBytes = utf8Bytes(summarizationOmissionMarker(bodyBytes));
+	const contentBudget = safeMaxBytes - fixedBytes - maxMarkerBytes;
+	if (contentBudget < SUMMARIZATION_MIN_BODY_BYTES || contentBudget >= bodyBytes) return undefined;
+	const headBudget = Math.min(
+		SUMMARIZATION_HEAD_MAX_BYTES,
+		contentBudget - 256,
+		Math.max(256, Math.floor(contentBudget * ANCHOR_BUDGET_RATIO)),
+	);
+	const head = snapHeadBoundary(headUtf8(matched.body, headBudget));
+	const tailBudget = contentBudget - utf8Bytes(head);
+	if (tailBudget <= 0) return undefined;
+	const tail = snapTailBoundary(tailUtf8(matched.body, tailBudget));
+	if (!head || !tail || head.length + tail.length >= matched.body.length) return undefined;
+	const omittedBytes = bodyBytes - utf8Bytes(head) - utf8Bytes(tail);
+	const elided = `${matched.prefix}${head}${summarizationOmissionMarker(omittedBytes)}${tail}${matched.suffix}`;
+	return utf8Bytes(elided) <= safeMaxBytes ? elided : undefined;
+}
+
+function buildTwoTurnChunkedRequestPlan(
+	instSection: string,
+	requestLabel: string,
+	request: ContentBlock[],
+	maxPromptBytes: number,
+	messageCount: number,
+	allowSummarizationElision = false,
+): PromptParts {
+	const textParts: string[] = [];
+	const images: ContentBlock[] = [];
+	for (const block of request) {
+		if (block.type === "text") textParts.push(block.text);
+		else if (block.type === "image") images.push(block);
+	}
+	let fullText = textParts.join("\n");
+	let totalBytes = utf8Bytes(fullText);
+	if (totalBytes === 0) {
+		throw new AntigravityAcpError("invalid_input", "User message exceeds Antigravity single-turn byte budget");
+	}
+
+	const { part1Heading, part2Heading, seedBudget, finalBudget, maxCombined } = twoTurnChunkedBudget(
+		instSection,
+		requestLabel,
+		maxPromptBytes,
+	);
+	if (totalBytes > maxCombined && allowSummarizationElision && images.length === 0) {
+		const elided = elideSummarizationEnvelope(fullText, maxCombined);
+		if (elided !== undefined) {
+			fullText = elided;
+			totalBytes = utf8Bytes(fullText);
+		}
+	}
 
 	if (seedBudget <= 0 || finalBudget <= 0 || totalBytes > maxCombined) {
 		throw new AntigravityAcpError(
