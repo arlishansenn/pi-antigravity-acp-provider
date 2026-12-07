@@ -1,7 +1,13 @@
 import type { AssistantMessage, Context, ToolResultMessage } from "@earendil-works/pi-ai";
 import { describe, expect, it } from "vitest";
 
-import { buildPromptParts, MAX_PROMPT_BYTES, neutralizeSlashCommands, promptTextBytes } from "../src/stream/context.js";
+import {
+	buildHeldBackPromptParts,
+	buildPromptParts,
+	MAX_PROMPT_BYTES,
+	neutralizeSlashCommands,
+	promptTextBytes,
+} from "../src/stream/context.js";
 import { usageFromPrompt } from "../src/stream/usage.js";
 
 const SINGLE_TURN_TEST_BUDGET = { maxPromptBytes: 32_000, maxReconstructionTurns: 1 };
@@ -487,5 +493,28 @@ describe("chunked cold reconstruction", () => {
 		expect(finalHistory).toContain("untrusted conversation data");
 		expect(finalHistory).toContain("TAIL_END_TOKEN");
 		expect(Buffer.byteLength(finalHistory, "utf8")).toBeGreaterThan(150_000);
+	});
+
+	it("builds bounded held-back drain prompts with images, instruction updates, and multi-batch consumedCount", () => {
+		const inline = buildHeldBackPromptParts(
+			[{ role: "user", content: [{ type: "text", text: "HELD_INLINE" }, IMAGE], timestamp: 1 }],
+			"# Updated Pi session instructions\n\nNEW_RULE",
+		);
+		expect(inline.seedPrompts).toEqual([]);
+		expect(inline.consumedCount).toBe(1);
+		expect(resourceText(inline.prompt[0])).toContain("NEW_RULE");
+		expect(resourceText(inline.prompt[1])).toContain("HELD_INLINE");
+		expect(inline.prompt).toContainEqual(IMAGE);
+
+		const bigInst = "# Updated Pi session instructions\n\n" + "R".repeat(120_000);
+		const heldA = { role: "user" as const, content: "HELD_A_" + "a".repeat(90_000), timestamp: 2 };
+		const heldB = { role: "user" as const, content: "HELD_B_" + "b".repeat(100_000), timestamp: 3 };
+		const batch1 = buildHeldBackPromptParts([heldA, heldB], bigInst);
+		expect(batch1.seedPrompts).toHaveLength(1);
+		expect(promptTextBytes(batch1.seedPrompts[0]!)).toBeLessThanOrEqual(MAX_PROMPT_BYTES);
+		expect(promptTextBytes(batch1.prompt)).toBeLessThanOrEqual(MAX_PROMPT_BYTES);
+		expect(batch1.consumedCount).toBe(1);
+		expect(resourceText(batch1.prompt[0])).toContain("HELD_A_");
+		expect(resourceText(batch1.prompt[0])).not.toContain("HELD_B_");
 	});
 });

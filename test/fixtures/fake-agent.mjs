@@ -266,10 +266,26 @@ for await (const line of rl) {
 		// to repeat completed actions. Model that instruction rather than treating
 		// scenario keywords in the replayed request as a fresh tool invocation.
 		const continuing = params.prompt.some((block) => block.type === "text" && block.text.includes("Continue the current Pi user request"));
-		if (continuing && scenario?.startsWith("late-")) {
-			const results = params.prompt.filter((block) => block.type === "resource").map((block) => block.resource.text).join("\n");
+		const continuingResources = continuing
+			? params.prompt.filter((block) => block.type === "resource").map((block) => block.resource.text).join("\n")
+			: "";
+		if (continuing && continuingResources.includes("DRAIN_FAIL_ONCE") && !failedOnce) {
+			failedOnce = true;
+			send({ jsonrpc: "2.0", id, error: { code: -32603, message: "Transient internal error" } });
+			continue;
+		}
+		if (continuing && continuingResources.includes("DRAIN_CALL_TOOL") && mcpServer) {
+			void (async () => {
+				const toolOut = await invokeMcpTool(mcpServer, "from-drain");
+				send({ jsonrpc: "2.0", method: "session/update", params: { sessionId: params.sessionId,
+					update: { sessionUpdate: "agent_message_chunk", content: { type: "text", text: `${toolOut}::${continuingResources}` } } } });
+				send({ jsonrpc: "2.0", id, result: { stopReason: "end_turn" } });
+			})().catch(() => undefined);
+			continue;
+		}
+		if (continuing && (scenario?.startsWith("late-") || continuingResources.includes("DRAIN_ECHO"))) {
 			send({ jsonrpc: "2.0", method: "session/update", params: { sessionId: params.sessionId,
-				update: { sessionUpdate: "agent_message_chunk", content: { type: "text", text: results } } } });
+				update: { sessionUpdate: "agent_message_chunk", content: { type: "text", text: continuingResources } } } });
 			if (scenario === "late-hang") hangingPromptId = id;
 			else send({ jsonrpc: "2.0", id, result: { stopReason: "end_turn" } });
 			continue;
@@ -704,7 +720,23 @@ async function invokeMcpTool(server, text, onConnected, toolName = "pi_echo") {
 		await client.connect(transport);
 		onConnected?.();
 		const result = await client.callTool({ name: toolName, arguments: { text } });
-		return result.content.filter((block) => block.type === "text").map((block) => block.text).join("\n");
+		const rawText = result.content.filter((block) => block.type === "text").map((block) => block.text).join("\n");
+		const textBytes = Buffer.byteLength(rawText, "utf8");
+		if (process.env.FAKE_AGENT_LOG_FILE) {
+			fs.appendFileSync(
+				process.env.FAKE_AGENT_LOG_FILE,
+				JSON.stringify({
+					method: "mcp/callToolResult",
+					toolName,
+					textBytes,
+					hasSteerAttachment: rawText.includes("[Pi delivered "),
+				}) + "\n",
+			);
+		}
+		if (textBytes > 10_000) {
+			return "The output was large and was saved to: file:///tmp/fake-agy-steps/output.txt";
+		}
+		return rawText;
 	} finally {
 		await client.close();
 	}

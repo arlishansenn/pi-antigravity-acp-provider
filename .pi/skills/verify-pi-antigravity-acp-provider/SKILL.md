@@ -18,7 +18,7 @@ npm ci                       # in the checkout
 VERIFY_REPO_ROOT=/path/to/checkout .pi/skills/verify-pi-antigravity-acp-provider/bin/verify.sh all
 ```
 
-`all` runs doctor, `steer-tool`, then `cleanup`, and exits non-zero on any FAIL. `MODEL=antigravity-acp/<id>` overrides the model (default `antigravity-acp/gemini-3.8-flash`). `PI_BIN` overrides the Pi executable. `TURN_TIMEOUT` bounds one drive in seconds (default 300).
+`all` runs doctor, `steer-tool`, `steer-large-tool`, then `cleanup`, and exits non-zero on any FAIL. `MODEL=antigravity-acp/<id>` overrides the model (default `antigravity-acp/gemini-3.8-flash`). `PI_BIN` overrides the Pi executable. `TURN_TIMEOUT` bounds one drive in seconds (default 300).
 
 ## Doctor
 
@@ -31,6 +31,7 @@ Read-only, no model turn. Checks `pi` and `node` on PATH, the provider entry `ex
 ## Drive
 
 - `verify.sh steer-tool`: a fresh print-mode Pi session loads the provider and `bin/steer-extension.ts`, which registers the tool `verify_hold_and_steer`. The prompt asks the model to call that tool once and then reply with the `STEER_TOKEN` value of any message that reached it while the tool ran. The tool mints a random token, writes it to `token.txt` in the evidence directory, delivers it through `pi.sendMessage(..., { deliverAs: "steer" })`, and returns `done`. That is the shape pi-herdr-agents uses for `subagent_result` and pi-bg-tasks for completion notices. The token exists only in the steer message, so a reply that carries it proves the provider delivered the steer to the model in the same turn. `NO_STEER` or any reply without the token is a FAIL. Details in [features/mid-turn-steer.md](features/mid-turn-steer.md).
+- `verify.sh steer-large-tool`: runs the same round trip with `VERIFY_TOOL_RESULT_BYTES=12000` so Antigravity spills the MCP `CallToolResult` to `.system_generated/steps/<N>/output.txt`, and instructs the model not to call `view_file`. Passing proves the provider held back the steer from the oversized `CallToolResult` and automatically drained it via a warm `session/prompt` before ending the Pi turn.
 
 ## Evidence
 
@@ -55,7 +56,7 @@ Kills only the Pi PID recorded in `pids` (and its children) if it is still alive
 
 ## Helpers
 
-- `bin/verify.sh`: doctor, steer-tool, cleanup, all.
+- `bin/verify.sh`: doctor, steer-tool, steer-large-tool, cleanup, all.
 - `bin/steer-extension.ts`: Pi extension that registers `verify_hold_and_steer`. Loaded with `-e`; never installed.
 - `bin/final-reply.mjs <pi-events.jsonl>`: prints the final assistant text from a print-mode event stream.
 - `bin/fault-proxy.mjs` and `bin/fault-run.sh <pass|stall|swallow|close> <host-regex> <port>`: inject a fault on one upstream host in front of the real runtime. See [features/upstream-failures.md](features/upstream-failures.md).

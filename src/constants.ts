@@ -13,3 +13,5 @@ export const DEFAULT_MAX_BINDINGS = 4;
 export const DEFAULT_BINDING_IDLE_MS = 5 * 60_000;
 export const DEFAULT_MAX_RECONSTRUCTION_TURNS = 2;
 export const MAX_ALLOWED_RECONSTRUCTION_TURNS = 2;
+// agy spills MCP CallToolResults over 10,000 bytes to `.system_generated/steps/<N>/output.txt`.
+export const MAX_INLINE_MCP_CARRIER_BYTES = 8_000;

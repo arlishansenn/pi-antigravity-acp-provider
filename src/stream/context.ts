@@ -96,6 +96,10 @@ export interface PromptParts {
 	messageCount: number;
 }
 
+export interface HeldBackPromptParts extends PromptParts {
+	consumedCount: number;
+}
+
 interface HistoryEntry {
 	label: string;
 	body?: string;
@@ -291,6 +295,86 @@ function buildWarmPromptParts(
 	}
 
 	return { seedPrompts: [], prompt: assembleWarm(instructionUpdate), messageCount: context.messages.length };
+}
+
+export function buildHeldBackPromptParts(
+	heldBack: Message[],
+	instructionUpdate?: string,
+	budget?: PromptBudgetOptions,
+): HeldBackPromptParts {
+	if (heldBack.length === 0) {
+		throw new AntigravityAcpError("invalid_input", "No held-back Pi messages to deliver");
+	}
+	const maxPromptBytes = budget?.maxPromptBytes ?? MAX_PROMPT_BYTES;
+	const maxTurns = clampTurns(budget?.maxReconstructionTurns ?? DEFAULT_MAX_RECONSTRUCTION_TURNS);
+	const tailText = REQUEST_BOUNDARY + WARM_CONTINUATION;
+	const tailBytes = utf8Bytes(tailText);
+
+	const appendHeldImages = (prompt: ContentBlock[], subset: Message[]): void => {
+		for (const message of subset) {
+			if (!Array.isArray(message.content)) continue;
+			for (const block of message.content) {
+				if (block.type === "image") prompt.push({ type: "image", data: block.data, mimeType: block.mimeType });
+			}
+		}
+	};
+
+	const assembleHeld = (subset: Message[], inlineInst: string | undefined): ContentBlock[] => {
+		const prompt: ContentBlock[] = [];
+		if (inlineInst) prompt.push(contextResource("instructions-update", inlineInst));
+		prompt.push(contextResource(
+			"held-back",
+			(prompt.length > 0 ? REQUEST_BOUNDARY : "") +
+				[HELD_BACK_HEADING, ...subset.map((message) => renderHistoryMessage(message, "attached"))].join(ENTRY_SEPARATOR),
+		));
+		appendHeldImages(prompt, subset);
+		prompt.push({ type: "text", text: tailText });
+		return prompt;
+	};
+
+	const fullInline = assembleHeld(heldBack, instructionUpdate);
+	if (promptTextBytes(fullInline) <= maxPromptBytes) {
+		assertPromptFitsAgent(fullInline);
+		return { seedPrompts: [], prompt: fullInline, messageCount: 0, consumedCount: heldBack.length };
+	}
+
+	const seedPrompts: ContentBlock[][] = [];
+	let inlineInst = instructionUpdate;
+	if (instructionUpdate && maxTurns >= 2) {
+		const seedPrompt: ContentBlock[] = [
+			contextResource("instructions-update", instructionUpdate),
+			{ type: "text", text: SEED_INSTRUCTIONS_TRAILER },
+		];
+		assertPromptFitsAgent(seedPrompt);
+		seedPrompts.push(seedPrompt);
+		inlineInst = undefined;
+	}
+
+	for (let count = heldBack.length; count >= 1; count--) {
+		const candidate = assembleHeld(heldBack.slice(0, count), inlineInst);
+		if (promptTextBytes(candidate) <= maxPromptBytes) {
+			assertPromptFitsAgent(candidate);
+			return { seedPrompts, prompt: candidate, messageCount: 0, consumedCount: count };
+		}
+	}
+
+	const first = heldBack[0]!;
+	const prompt: ContentBlock[] = [];
+	if (inlineInst) prompt.push(contextResource("instructions-update", inlineInst));
+	const prefix = prompt.length > 0 ? REQUEST_BOUNDARY : "";
+	const sectionBudget = Math.max(
+		0,
+		maxPromptBytes - promptTextBytes(prompt) - tailBytes - RESOURCE_OVERHEAD_BYTES - utf8Bytes(prefix),
+	);
+	const bounded = boundedSectionByBytes(HELD_BACK_HEADING, formatMessage(first, "attached"), sectionBudget, false);
+	if (!bounded) {
+		throw new AntigravityAcpError("invalid_input", "Held-back Pi message does not fit in the Antigravity ACP context budget");
+	}
+	prompt.push(contextResource("held-back", prefix + bounded));
+	appendHeldImages(prompt, [first]);
+	prompt.push({ type: "text", text: tailText });
+	assertPromptFitsAgent(prompt);
+	return { seedPrompts, prompt, messageCount: 0, consumedCount: 1 };
 }
 
 function buildRequestBlocks(latest: Message): ContentBlock[] {
