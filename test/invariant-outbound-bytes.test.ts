@@ -155,3 +155,157 @@ describe("tool-free / headless mode invariant: yolo downgrades to default and de
 		expect(prompts[0]?.mode).toBe("default");
 	});
 });
+
+const summarizationSystemPrompt =
+	"You are a context summarization assistant. Do NOT continue the conversation. ONLY output the structured summary.";
+
+function buildOversizedCompactionPrompt(targetBytes = 1_345_201): string {
+	const head = "[User]: GOAL_ANCHOR_HEAD_CANARY — preserve initial objective across compaction\n\n[Assistant]: Acknowledged initial objective.";
+	const nestedTagTrap =
+		"[Tool result]: Read compaction.js snippet:\nlet promptText = `<conversation>\\n${conversationText}\\n</conversation>\\n\\n`;";
+	const tail = "[User]: Latest status check before compact\n\n[Assistant]: NEWEST_TAIL_CANARY — recent state right before cut point.";
+	const suffix =
+		"\n</conversation>\n\n<previous-summary>\n## Goal\nPREV_SUMMARY_CANARY_42\n</previous-summary>\n\n" +
+		"The messages above are NEW conversation messages to incorporate into the existing summary provided in <previous-summary> tags. FINAL_INSTRUCTION_CANARY";
+	const prefix = "<conversation>\n";
+	const chunkUnit = "[Assistant]: Middle progress entry with UTF-8 漢字 and routine diagnostics.\n\n";
+	const fixedBytes = Buffer.byteLength(`${prefix}${head}\n\n${nestedTagTrap}\n\n\n\n${tail}${suffix}`, "utf8");
+	const needed = targetBytes - fixedBytes;
+	const unitBytes = Buffer.byteLength(chunkUnit, "utf8");
+	const repeatCount = Math.floor(needed / unitBytes);
+	const remainder = needed - repeatCount * unitBytes;
+	const middle = `${chunkUnit.repeat(repeatCount)}${"m".repeat(remainder)}`;
+	const full = `${prefix}${head}\n\n${nestedTagTrap}\n\n${middle}\n\n${tail}${suffix}`;
+	if (Buffer.byteLength(full, "utf8") !== targetBytes) {
+		throw new Error(`Expected ${targetBytes} UTF-8 bytes, got ${Buffer.byteLength(full, "utf8")}`);
+	}
+	return full;
+}
+
+function buildOversizedTurnPrefixPrompt(minBytes = 620_000): string {
+	const head = "[User]: SPLIT_HEAD_CANARY — start of turn being split";
+	const nestedTrap = "[Tool result]: Example markdown:\n\n# Instructions\nNot the outer instructions block.";
+	const tail = "[Assistant tool calls]: edit(path=\"src/stream/context.ts\")\n\n[Tool result]: SPLIT_TAIL_CANARY — latest tool output in split prefix.";
+	const suffix = "\n\n# Instructions\nCreate a concise checkpoint of the user's request and progress. SPLIT_TURN_INSTRUCTION_CANARY";
+	const unit = "[Assistant]: Intermediate step in long split turn.\n\n";
+	const repeatCount = Math.ceil(minBytes / Buffer.byteLength(unit, "utf8"));
+	return `# Conversation\n${head}\n\n${nestedTrap}\n\n${unit.repeat(repeatCount)}${tail}${suffix}`;
+}
+
+describe("ephemeral Pi compaction and summarization envelopes above 352 KiB", () => {
+	it("bounds a 1,345,201-byte <conversation> compaction request across 2 turns while preserving head, tail, previous-summary, and instructions", async () => {
+		const root = fs.mkdtempSync(path.join(os.tmpdir(), "invariant-compact-xml-"));
+		roots.push(root);
+		const log = path.join(root, "calls.jsonl");
+		fs.writeFileSync(log, "");
+		const runtime = new AntigravityRuntime((options) => new AntigravityAcpConnection({
+			...options, command: process.execPath, args: [fakeAgent],
+			env: { ...process.env, FAKE_AGENT_LOG_FILE: log },
+		}), "yolo");
+		runtimes.push(runtime);
+
+		const promptText = buildOversizedCompactionPrompt(1_345_201);
+		const writer = runtime.stream(model, {
+			systemPrompt: summarizationSystemPrompt,
+			messages: [{ role: "user", content: [{ type: "text", text: promptText }], timestamp: 1 }],
+		}, { sessionId: "compaction-repro", cacheRetention: "none", apiKey: "test-key" });
+		for await (const _event of writer.stream) void _event;
+
+		expect(writer.message.stopReason).toBe("stop");
+		const prompts = fs.readFileSync(log, "utf8").split("\n").filter(Boolean)
+			.map((line) => JSON.parse(line) as { method: string; prompt?: ContentBlock[] })
+			.filter((entry) => entry.method === "session/prompt");
+		expect(prompts).toHaveLength(2);
+		for (const entry of prompts) {
+			const blocks = entry.prompt ?? [];
+			expect(decodedBytes(blocks)).toBeLessThanOrEqual(AGY_DECODED_PROMPT_LIMIT);
+			expect(combinedBlockText(blocks)).not.toContain("\uFFFD");
+		}
+		const delivered = prompts.map((entry) => combinedBlockText(entry.prompt ?? [])).join("\n");
+		expect(delivered).toContain(summarizationSystemPrompt);
+		expect(delivered).toContain("GOAL_ANCHOR_HEAD_CANARY");
+		expect(delivered).toMatch(/UTF-8 bytes of middle conversation omitted/u);
+		expect(delivered).toContain("NEWEST_TAIL_CANARY");
+		expect(delivered).toContain("PREV_SUMMARY_CANARY_42");
+		expect(delivered).toContain("FINAL_INSTRUCTION_CANARY");
+	});
+
+	it("bounds an oversized split-turn # Conversation / # Instructions summarization envelope across 2 turns", async () => {
+		const root = fs.mkdtempSync(path.join(os.tmpdir(), "invariant-compact-split-"));
+		roots.push(root);
+		const log = path.join(root, "calls.jsonl");
+		fs.writeFileSync(log, "");
+		const runtime = new AntigravityRuntime((options) => new AntigravityAcpConnection({
+			...options, command: process.execPath, args: [fakeAgent],
+			env: { ...process.env, FAKE_AGENT_LOG_FILE: log },
+		}), "yolo");
+		runtimes.push(runtime);
+
+		const promptText = buildOversizedTurnPrefixPrompt();
+		const writer = runtime.stream(model, {
+			systemPrompt: summarizationSystemPrompt,
+			messages: [{ role: "user", content: [{ type: "text", text: promptText }], timestamp: 1 }],
+		}, { sessionId: "split-turn-compact", cacheRetention: "none", apiKey: "test-key" });
+		for await (const _event of writer.stream) void _event;
+
+		expect(writer.message.stopReason).toBe("stop");
+		const prompts = fs.readFileSync(log, "utf8").split("\n").filter(Boolean)
+			.map((line) => JSON.parse(line) as { method: string; prompt?: ContentBlock[] })
+			.filter((entry) => entry.method === "session/prompt");
+		expect(prompts).toHaveLength(2);
+		for (const entry of prompts) {
+			expect(decodedBytes(entry.prompt ?? [])).toBeLessThanOrEqual(AGY_DECODED_PROMPT_LIMIT);
+		}
+		const delivered = prompts.map((entry) => combinedBlockText(entry.prompt ?? [])).join("\n");
+		expect(delivered).toContain("SPLIT_HEAD_CANARY");
+		expect(delivered).toMatch(/UTF-8 bytes of middle conversation omitted/u);
+		expect(delivered).toContain("SPLIT_TAIL_CANARY");
+		expect(delivered).toContain("SPLIT_TURN_INSTRUCTION_CANARY");
+	});
+
+	it("still rejects oversized <conversation> payloads on persistent sessions and non-summarization cacheRetention=none payloads", async () => {
+		const root = fs.mkdtempSync(path.join(os.tmpdir(), "invariant-compact-guard-"));
+		roots.push(root);
+		const log = path.join(root, "calls.jsonl");
+		fs.writeFileSync(log, "");
+		const runtime = new AntigravityRuntime((options) => new AntigravityAcpConnection({
+			...options, command: process.execPath, args: [fakeAgent],
+			env: { ...process.env, FAKE_AGENT_LOG_FILE: log },
+		}), "yolo", undefined, { maxReconstructionTurns: 2 });
+		runtimes.push(runtime);
+
+		const compactionPrompt = buildOversizedCompactionPrompt(1_345_201);
+		const persistentWriter = runtime.stream(model, {
+			systemPrompt: summarizationSystemPrompt,
+			messages: [{ role: "user", content: [{ type: "text", text: compactionPrompt }], timestamp: 1 }],
+		}, { sessionId: "persistent-must-reject", apiKey: "test-key" });
+		for await (const _event of persistentWriter.stream) void _event;
+		expect(persistentWriter.message.stopReason).toBe("error");
+		expect(persistentWriter.message.errorMessage).toMatch(/1345201 UTF-8 bytes, exceeding the 2-turn lossless ceiling of 360448 bytes/u);
+
+		const nonEnvelopeWriter = runtime.stream(model, {
+			systemPrompt: hermesInstructions,
+			messages: [{ role: "user", content: "q".repeat(500_000), timestamp: 1 }],
+		}, { sessionId: "ephemeral-non-envelope", cacheRetention: "none", apiKey: "test-key" });
+		for await (const _event of nonEnvelopeWriter.stream) void _event;
+		expect(nonEnvelopeWriter.message.stopReason).toBe("error");
+		expect(nonEnvelopeWriter.message.errorMessage).toMatch(/exceeding the 2-turn lossless ceiling/u);
+
+		const singleTurnRuntime = new AntigravityRuntime((options) => new AntigravityAcpConnection({
+			...options, command: process.execPath, args: [fakeAgent],
+			env: { ...process.env, FAKE_AGENT_LOG_FILE: log },
+		}), "yolo", undefined, { maxReconstructionTurns: 1 });
+		runtimes.push(singleTurnRuntime);
+		const singleTurnWriter = singleTurnRuntime.stream(model, {
+			systemPrompt: summarizationSystemPrompt,
+			messages: [{ role: "user", content: [{ type: "text", text: compactionPrompt }], timestamp: 1 }],
+		}, { sessionId: "single-turn-reject", cacheRetention: "none", apiKey: "test-key" });
+		for await (const _event of singleTurnWriter.stream) void _event;
+		expect(singleTurnWriter.message.stopReason).toBe("error");
+
+		const prompts = fs.readFileSync(log, "utf8").split("\n").filter(Boolean)
+			.map((line) => JSON.parse(line) as { method: string })
+			.filter((entry) => entry.method === "session/prompt");
+		expect(prompts).toHaveLength(0);
+	});
+});
