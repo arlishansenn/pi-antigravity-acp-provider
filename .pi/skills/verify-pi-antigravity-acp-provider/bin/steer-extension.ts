@@ -21,7 +21,9 @@ export default function steerExtension(pi: ExtensionAPI): void {
 				content: [{ type: "text", text: `STEER_TOKEN=${token}. If this reaches you while the tool runs, reply with exactly the token and nothing else.` }],
 				display: true,
 			}, { deliverAs: "steer" });
-			return { content: [{ type: "text", text: "done" }], details: { token } };
+			const padBytes = Math.max(0, Number(process.env.VERIFY_TOOL_RESULT_BYTES ?? 0) || 0);
+			const text = padBytes > 0 ? `done\n${"x".repeat(padBytes)}` : "done";
+			return { content: [{ type: "text", text }], details: { token, padBytes } };
 		},
 	});
 }

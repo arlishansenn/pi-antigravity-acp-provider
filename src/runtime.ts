@@ -36,11 +36,17 @@ import {
 	DEFAULT_MAX_BINDINGS,
 	DEFAULT_MAX_RECONSTRUCTION_TURNS,
 	MAX_ALLOWED_RECONSTRUCTION_TURNS,
+	MAX_INLINE_MCP_CARRIER_BYTES,
 	MANAGED_AUTH_MARKER,
 	PERMISSION_RESULT_KIND,
 	PERMISSION_TOOL_NAME,
 } from "./constants.js";
-export { MANAGED_AUTH_MARKER, PERMISSION_RESULT_KIND, PERMISSION_TOOL_NAME } from "./constants.js";
+export {
+	MANAGED_AUTH_MARKER,
+	MAX_INLINE_MCP_CARRIER_BYTES,
+	PERMISSION_RESULT_KIND,
+	PERMISSION_TOOL_NAME,
+} from "./constants.js";
 import { mapSessionUpdate } from "./acp/events.js";
 import { ensureAntigravityAcpReady } from "./acp/setup.js";
 import { HeadlessOAuthRelay, shouldUseHeadlessOAuth } from "./acp/headless-oauth.js";
@@ -669,7 +675,7 @@ export class AntigravityRuntime {
 						conversation.length >= boundary &&
 						messagesFingerprint(conversation.slice(0, boundary)) === binding.deliveredFingerprint;
 					const undelivered: Context["messages"] = [];
-					let carrier: (typeof results)[number] | undefined;
+					let inlineCarrier: { carrier: (typeof results)[number]; attached: CallToolResult } | undefined;
 					if (!prefixValid) {
 						binding.needsReconstruction = true;
 					} else {
@@ -683,19 +689,19 @@ export class AntigravityRuntime {
 							seen.add(fingerprint);
 							undelivered.push(message);
 						}
-						// ACP permission responses carry no content, so only a tool result can deliver these in-turn.
-						carrier = undelivered.length > 0
-							? results.filter(({ message }) => !message?.isError).at(-1) ?? results.at(-1)
-							: undefined;
-						binding.deliveredHeldBack = carrier ? [] : undelivered.map(messageFingerprint);
+						inlineCarrier = selectInlineCarrier(results, undelivered);
+						binding.deliveredHeldBack = inlineCarrier ? [] : undelivered.map(messageFingerprint);
 					}
 					binding.deliveredCount = conversation.length;
 					binding.deliveredFingerprint = messagesFingerprint(conversation);
 					this.commitProgress(binding);
 					for (const { pending, message } of results) {
 						binding.pendingTools.delete(pending.invocation.id);
-						const toolResult = toMcpToolResult(message as ToolResultMessage);
-						pending.resolve(pending === carrier?.pending ? attachUndelivered(toolResult, undelivered) : toolResult);
+						pending.resolve(
+							pending === inlineCarrier?.carrier.pending
+								? inlineCarrier.attached
+								: toMcpToolResult(message as ToolResultMessage),
+						);
 					}
 					if (permission && permissionMatch) {
 						const permissionResult = permissionMatch.result;
@@ -886,6 +892,7 @@ export class AntigravityRuntime {
 				let activeWriter = reconcilePromptResponse(response, writerReplyText(binding.writer ?? writer));
 				dropUncommittedSeededBinding = false;
 				while (
+					!binding.abortRequested &&
 					binding.deliveredHeldBack.length > 0 &&
 					response.stopReason !== "cancelled" &&
 					response.stopReason !== "max_tokens" &&
@@ -927,8 +934,8 @@ export class AntigravityRuntime {
 					binding.deliveredHeldBack = remainingHeldBack;
 					binding.contextUsed = undefined;
 					binding.inferences = 0;
-					let restoreHeldBackOnOuterFail = false;
 					try {
+						if (binding.abortRequested) throw abortError();
 						if (adaptedDrain.seedPrompts.length > 0) {
 							dropUncommittedSeededBinding = true;
 							await this.runSeedTurns(
@@ -948,6 +955,7 @@ export class AntigravityRuntime {
 								binding.instructionsText = latestInstructions;
 							}
 						}
+						if (binding.abortRequested) throw abortError();
 						response = await binding.connection.prompt(
 							{ sessionId: binding.session.sessionId, prompt: adaptedDrain.prompt },
 							options.signal,
@@ -962,10 +970,11 @@ export class AntigravityRuntime {
 							: writerReplyText(writerAfterDrain);
 						activeWriter = reconcilePromptResponse(response, drainReplyText);
 					} catch (error) {
-						if (!binding.needsReconstruction && binding.deliveredCount === preDrainDeliveredCount) {
-							restoreHeldBackOnOuterFail = true;
-						}
-						if (restoreHeldBackOnOuterFail) {
+						if (
+							!dropUncommittedSeededBinding &&
+							!binding.needsReconstruction &&
+							binding.deliveredCount === preDrainDeliveredCount
+						) {
 							const failingWriter = binding.writer ?? writer;
 							failingWriter.fail(error, isAbort(error));
 							binding.deliveredHeldBack = previousHeldBack;
@@ -1896,6 +1905,36 @@ function undeliveredSince(
 	return messages
 		.slice(boundary)
 		.filter((message) => message.role !== "system" && message.role !== "assistant" && !delivered.has(message));
+}
+
+function mcpToolResultBytes(result: CallToolResult): number {
+	let total = 0;
+	for (const block of result.content) {
+		if (total > 0) total += 1;
+		if (block.type === "text") total += Buffer.byteLength(block.text, "utf8");
+		else if (block.type === "image") total += Buffer.byteLength(block.data, "utf8");
+		else total += Buffer.byteLength(JSON.stringify(block), "utf8");
+	}
+	return total;
+}
+
+function selectInlineCarrier<T extends { message: ToolResultMessage | undefined }>(
+	results: readonly T[],
+	undelivered: Context["messages"],
+): { carrier: T; attached: CallToolResult } | undefined {
+	if (undelivered.length === 0 || results.length === 0) return undefined;
+	const ordered = [
+		...results.filter(({ message }) => !message?.isError).reverse(),
+		...results.filter(({ message }) => Boolean(message?.isError)).reverse(),
+	];
+	for (const candidate of ordered) {
+		if (!candidate.message) continue;
+		const attached = attachUndelivered(toMcpToolResult(candidate.message), undelivered);
+		if (mcpToolResultBytes(attached) <= MAX_INLINE_MCP_CARRIER_BYTES) {
+			return { carrier: candidate, attached };
+		}
+	}
+	return undefined;
 }
 
 function attachUndelivered(result: CallToolResult, messages: Context["messages"]): CallToolResult {

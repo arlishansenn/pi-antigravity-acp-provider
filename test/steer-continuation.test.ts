@@ -42,7 +42,10 @@ function setup() {
 		.map((entry) => (entry.prompt ?? []).map((block) => block.type === "text" ? block.text ?? "" : block.resource?.text ?? "").join("\n"));
 	const acpLedger = (sessionId: string) => store.get(sessionId)?.messageCount;
 	const acpNewSessions = () => fs.readFileSync(log, "utf8").split("\n").filter((line) => line.includes('"method":"session/new"')).length;
-	return { runtime, acpPrompts, acpLedger, acpNewSessions };
+	const mcpResults = () => fs.readFileSync(log, "utf8").split("\n").filter(Boolean)
+		.map((line) => JSON.parse(line) as { method: string; toolName?: string; textBytes?: number; hasSteerAttachment?: boolean })
+		.filter((entry) => entry.method === "mcp/callToolResult");
+	return { runtime, acpPrompts, acpLedger, acpNewSessions, mcpResults };
 }
 async function drain(writer: PiEventWriter) { for await (const _event of writer.stream) void _event; return writer.message; }
 const user = (content: string, timestamp: number): Context["messages"][number] => ({ role: "user", content, timestamp });
@@ -255,5 +258,94 @@ describe("mid-turn steer arriving in the same continuation as tool or permission
 		const retry = await drain(runtime.stream(model, { tools, messages: [...beforeSteer, steer] }, options));
 		expect(retry.stopReason).toBe("stop");
 		expect(acpPrompts()[2]?.split("SAME_TEXT")).toHaveLength(2);
+	});
+
+	it("holds back a steer from an 11 KiB MCP tool result so agy 10 KiB output.txt spill cannot hide it, and drains it in-turn", async () => {
+		const { runtime, acpPrompts, mcpResults } = setup();
+		const options = { sessionId: "steer-large-tool", apiKey: "test-key" };
+		const request = user("use bridge", 1);
+		const first = await drain(runtime.stream(model, { tools, messages: [request] }, options));
+		const echo = calls(first).find((call) => call.name === "echo")!;
+		const largeOutput = "L".repeat(11_000);
+		const steerBody = `${STEER} DRAIN_ECHO ${"S".repeat(3_000)}`;
+		const steer = user(steerBody, 4);
+		const beforeSteer = [request, first, result(echo, largeOutput, 2)];
+
+		const continued = await drain(runtime.stream(model, { tools, messages: [...beforeSteer, steer] }, options));
+		expect(continued.stopReason).toBe("stop");
+		expect(mcpResults()).toHaveLength(1);
+		expect(mcpResults()[0]?.hasSteerAttachment).toBe(false);
+		expect(acpEcho(continued)).toContain(STEER);
+		expect(acpPrompts()).toHaveLength(2);
+		expect(acpPrompts()[1]).toContain("# Pi messages received during the previous Antigravity turn");
+		expect(acpPrompts()[1]?.split(STEER)).toHaveLength(2);
+
+		const next = await drain(runtime.stream(model, { tools, messages: [...beforeSteer, steer, continued, user("next turn", 5)] }, options));
+		expect(next.stopReason).toBe("stop");
+		expect(acpPrompts()).toHaveLength(3);
+		expect(acpPrompts()[2]).not.toContain(STEER);
+	});
+
+	it("defers a steer past an 11 KiB tool result and delivers it inline on the next small tool result in the same turn", async () => {
+		const { runtime, acpPrompts, mcpResults } = setup();
+		const options = { sessionId: "steer-large-then-small", apiKey: "test-key" };
+		const request = user("use bridge sequential", 1);
+		const first = await drain(runtime.stream(model, { tools, messages: [request] }, options));
+		const firstEcho = calls(first).find((call) => call.name === "echo")!;
+		const steer = user(STEER, 3);
+		const second = await drain(runtime.stream(model, { tools, messages: [request, first, result(firstEcho, "L".repeat(11_000), 2), steer] }, options));
+		expect(second.stopReason).toBe("toolUse");
+		const secondEcho = calls(second).find((call) => call.name === "echo")!;
+
+		const completed = await drain(runtime.stream(model, { tools, messages: [
+			request, first, result(firstEcho, "L".repeat(11_000), 2), steer, second, result(secondEcho, "small-second-out", 4),
+		] }, options));
+		expect(completed.stopReason).toBe("stop");
+		expect(mcpResults()).toHaveLength(2);
+		expect(mcpResults()[0]?.hasSteerAttachment).toBe(false);
+		expect(mcpResults()[1]?.hasSteerAttachment).toBe(true);
+		expect(mcpResults()[1]!.textBytes!).toBeLessThanOrEqual(8_000);
+		expect(acpEcho(completed)).toContain("small-second-out");
+		expect(acpEcho(completed).split(STEER)).toHaveLength(2);
+		expect(acpPrompts()).toHaveLength(1);
+	});
+
+	it("holds back a > 8 KiB steer even when the tool result itself is tiny, and drains it via warm session/prompt", async () => {
+		const { runtime, acpPrompts, mcpResults } = setup();
+		const options = { sessionId: "steer-huge-payload", apiKey: "test-key" };
+		const request = user("use bridge", 1);
+		const first = await drain(runtime.stream(model, { tools, messages: [request] }, options));
+		const echo = calls(first).find((call) => call.name === "echo")!;
+		const hugeSteer = user(`${STEER} DRAIN_ECHO ${"H".repeat(9_000)}`, 4);
+		const continued = await drain(runtime.stream(model, { tools, messages: [request, first, result(echo, "done", 2), hugeSteer] }, options));
+		expect(continued.stopReason).toBe("stop");
+		expect(mcpResults()).toHaveLength(1);
+		expect(mcpResults()[0]?.hasSteerAttachment).toBe(false);
+		expect(acpEcho(continued)).toContain("done");
+		expect(acpEcho(continued).split(STEER)).toHaveLength(2);
+		expect(acpPrompts()).toHaveLength(2);
+	});
+
+	it("picks an inline-fitting parallel tool result instead of blindly picking the last result when the last result is oversized", async () => {
+		const { runtime, acpPrompts, mcpResults } = setup();
+		const options = { sessionId: "steer-parallel-fit", apiKey: "test-key" };
+		const request = user("use bridge parallel", 1);
+		const first = await drain(runtime.stream(model, { tools, messages: [request] }, options));
+		const echoes = calls(first).filter((call) => call.name === "echo");
+		expect(echoes).toHaveLength(2);
+		const answers = [
+			result(echoes[0]!, "small-first-parallel", 2),
+			result(echoes[1]!, "L".repeat(11_000), 2),
+		];
+		const steer = user(STEER, 4);
+		const continued = await drain(runtime.stream(model, { tools, messages: [request, first, ...answers, steer] }, options));
+		expect(continued.stopReason).toBe("stop");
+		expect(mcpResults()).toHaveLength(2);
+		const attached = mcpResults().filter((entry) => entry.hasSteerAttachment);
+		expect(attached).toHaveLength(1);
+		expect(attached[0]!.textBytes!).toBeLessThanOrEqual(8_000);
+		expect(acpEcho(continued)).toContain("small-first-parallel");
+		expect(acpEcho(continued).split(STEER)).toHaveLength(2);
+		expect(acpPrompts()).toHaveLength(1);
 	});
 });

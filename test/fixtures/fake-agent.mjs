@@ -720,7 +720,23 @@ async function invokeMcpTool(server, text, onConnected, toolName = "pi_echo") {
 		await client.connect(transport);
 		onConnected?.();
 		const result = await client.callTool({ name: toolName, arguments: { text } });
-		return result.content.filter((block) => block.type === "text").map((block) => block.text).join("\n");
+		const rawText = result.content.filter((block) => block.type === "text").map((block) => block.text).join("\n");
+		const textBytes = Buffer.byteLength(rawText, "utf8");
+		if (process.env.FAKE_AGENT_LOG_FILE) {
+			fs.appendFileSync(
+				process.env.FAKE_AGENT_LOG_FILE,
+				JSON.stringify({
+					method: "mcp/callToolResult",
+					toolName,
+					textBytes,
+					hasSteerAttachment: rawText.includes("[Pi delivered "),
+				}) + "\n",
+			);
+		}
+		if (textBytes > 10_000) {
+			return "The output was large and was saved to: file:///tmp/fake-agy-steps/output.txt";
+		}
+		return rawText;
 	} finally {
 		await client.close();
 	}
