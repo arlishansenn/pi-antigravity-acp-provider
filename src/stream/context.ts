@@ -55,9 +55,12 @@ const LINE_BREAKS = /[\r\n\v\f\u0085\u2028\u2029]+/gu;
  */
 const SLASH_COMMAND = /(^|[\s\x1c-\x1f\x85])\/(?=(?:plan|usage|logout)(?:[\s\x1c-\x1f\x85]|$))/giu;
 const LEADING_SPACE = /^[\s\x1c-\x1f\x85]*/u;
+const SLASH_COMMAND_MARKER = "\u200B";
+const SLASH_COMMAND_MARKER_BYTES = Buffer.byteLength(SLASH_COMMAND_MARKER, "utf8");
+const UTF8_CODEPOINT_SPLIT_SLACK_BYTES = 3;
 
 export function neutralizeSlashCommands(text: string): string {
-	return text.replace(SLASH_COMMAND, "$1\u200B/");
+	return text.replace(SLASH_COMMAND, `$1${SLASH_COMMAND_MARKER}/`);
 }
 
 function neutralizeLeadingSlash(blocks: ContentBlock[]): void {
@@ -65,7 +68,9 @@ function neutralizeLeadingSlash(blocks: ContentBlock[]): void {
 		if (block.type !== "text") continue;
 		const start = LEADING_SPACE.exec(block.text)![0].length;
 		if (start === block.text.length) continue;
-		if (block.text[start] === "/") block.text = `${block.text.slice(0, start)}\u200B${block.text.slice(start)}`;
+		if (block.text[start] === "/") {
+			block.text = `${block.text.slice(0, start)}${SLASH_COMMAND_MARKER}${block.text.slice(start)}`;
+		}
 		return;
 	}
 }
@@ -380,8 +385,7 @@ function twoTurnChunkedBudget(instSection: string, requestLabel: string, maxProm
 	const part2Heading = `${requestLabel} (part 2 of 2 — combine with part 1 of 2 stored in the previous turn)\n\n`;
 	const instOverhead = instSection ? utf8Bytes(instSection) + utf8Bytes(SECTION_SEPARATOR) : 0;
 	const seedOverhead = RESOURCE_OVERHEAD_BYTES + instOverhead + utf8Bytes(part1Heading) + utf8Bytes(SEED_REQUEST_PART_TRAILER);
-	// Reserve 4 bytes in case neutralizeLeadingSlash prefixes U+200B (3 UTF-8 bytes) onto part 2.
-	const finalOverhead = utf8Bytes(part2Heading) + 4;
+	const finalOverhead = utf8Bytes(part2Heading) + SLASH_COMMAND_MARKER_BYTES;
 	const seedBudget = Math.max(0, turnCap - seedOverhead);
 	const finalBudget = Math.max(0, turnCap - finalOverhead);
 	const maxCombined = Math.min(MAX_CHUNKED_REQUEST_BYTES, seedBudget + finalBudget);
@@ -425,7 +429,7 @@ function snapTailBoundary(text: string): string {
 }
 
 function elideSummarizationEnvelope(text: string, maxBytes: number): string | undefined {
-	const safeMaxBytes = maxBytes - 4;
+	const safeMaxBytes = maxBytes - UTF8_CODEPOINT_SPLIT_SLACK_BYTES;
 	if (safeMaxBytes <= 0) return undefined;
 	if (utf8Bytes(text) <= safeMaxBytes) return text;
 	let matched: { prefix: string; body: string; suffix: string } | undefined;
