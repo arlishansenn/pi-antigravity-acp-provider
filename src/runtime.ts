@@ -53,7 +53,14 @@ import {
 } from "./mcp/bridge.js";
 import type { PermissionMode, ToolActivityMode } from "./config.js";
 import { resolveAcpModelId } from "./models.js";
-import { type PromptParts, assertLatestTurnFitsAgent, buildPromptParts, currentSystemInstructions, renderHistoryMessage } from "./stream/context.js";
+import {
+	type PromptParts,
+	assertLatestTurnFitsAgent,
+	buildHeldBackPromptParts,
+	buildPromptParts,
+	currentSystemInstructions,
+	renderHistoryMessage,
+} from "./stream/context.js";
 import { formatInstructionUpdate } from "./stream/instructions-diff.js";
 import { PiEventWriter } from "./stream/pi-events.js";
 import { usageFromPrompt } from "./stream/usage.js";
@@ -115,6 +122,7 @@ interface Binding {
 	deliveredInstructionsFingerprint: string | undefined;
 	deliveredInstructionsText: string | undefined;
 	deliveredHeldBack: string[];
+	latestContext: Context | undefined;
 	writer: PiEventWriter | undefined;
 	permission: PendingPermission | undefined;
 	pendingTools: Map<string, PendingPiTool>;
@@ -650,6 +658,7 @@ export class AntigravityRuntime {
 					binding = await this.getBinding(key, model, acpModelId, options.apiKey, writer, tools, options.signal, undefined, denyNativeTools);
 				} else {
 					binding.writer = writer;
+					binding.latestContext = context;
 					this.touchBinding(binding);
 					const delivered = new Set<Context["messages"][number]>();
 					for (const { message } of results) delivered.add(message as ToolResultMessage);
@@ -820,6 +829,7 @@ export class AntigravityRuntime {
 				binding.deliveredInstructionsFingerprint = nextInstructionsFingerprint;
 				binding.deliveredInstructionsText = nextInstructions;
 				binding.deliveredHeldBack = [];
+				binding.latestContext = context;
 				binding.contextUsed = undefined;
 				binding.inferences = 0;
 				binding.turnCompletion = new Promise<void>((resolve) => {
@@ -836,42 +846,143 @@ export class AntigravityRuntime {
 					dropUncommittedSeededBinding = true;
 					await this.runSeedTurns(binding, parts.seedPrompts, model, key, epoch, sessionEpoch, options.signal);
 				}
-				const response = await binding.connection.prompt(
+				const reconcilePromptResponse = (promptResponse: PromptResponse, replyText: string): PiEventWriter => {
+					const currentWriter = binding.writer ?? writer;
+					if (binding.abortRequested) throw abortError();
+					const usage = usageFromPrompt(promptResponse, model);
+					this.metrics.record(promptResponse, usage);
+					// agy reports exhaustion as an ordinary reply; fail it before the turn is persisted.
+					this.assertNotQuotaExhausted(binding, promptResponse, usage.totalTokens, replyText);
+					if (binding.contextUsed !== undefined) {
+						// Pi checks input + cacheRead for silent overflow, not totalTokens. For multiple inferences,
+						// only the latest context size is known, not its cache split; metrics above keep billed totals.
+						// Legacy agy can count cache reads twice in `used`; ACP 1.5.0 does not. Correct only
+						// a single inference whose reconciled prompt total proves that exact discrepancy.
+						// Never subtract aggregate cache reads from a multi-inference context update.
+						const contextUsed = binding.inferences === 1 && binding.contextUsed === usage.totalTokens + usage.cacheRead
+							? usage.totalTokens
+							: binding.contextUsed;
+						currentWriter.message.usage = {
+							...usage,
+							input: binding.inferences > 1 ? binding.contextUsed : usage.input,
+							cacheRead: binding.inferences > 1 ? 0 : usage.cacheRead,
+							totalTokens: contextUsed,
+						};
+					} else {
+						currentWriter.message.usage = usage.totalTokens === 0 && binding.knownContext !== undefined
+							? { ...usage, totalTokens: binding.knownContext }
+							: usage;
+					}
+					if (currentWriter.message.usage.totalTokens > 0) {
+						binding.knownContext = currentWriter.message.usage.totalTokens;
+					}
+					currentWriter.message.rawStopReason = promptResponse.stopReason;
+					return currentWriter;
+				};
+				let response = await binding.connection.prompt(
 					{ sessionId: binding.session.sessionId, prompt: parts.prompt },
 					options.signal,
 				);
-				if (onTurnAbort) options.signal?.removeEventListener("abort", onTurnAbort);
-				const activeWriter = binding.writer ?? writer;
-				if (binding.abortRequested) throw abortError();
-				const usage = usageFromPrompt(response, model);
-				this.metrics.record(response, usage);
-				// agy reports exhaustion as an ordinary reply; fail it before the turn is persisted.
-				this.assertNotQuotaExhausted(
-					binding,
-					response,
-					usage.totalTokens,
-					activeWriter.message.content.map((block) => block.type === "text" ? block.text : "").join(""),
-				);
-				if (binding.contextUsed !== undefined) {
-					// Pi checks input + cacheRead for silent overflow, not totalTokens. For multiple inferences,
-					// only the latest context size is known, not its cache split; metrics above keep billed totals.
-					// Legacy agy can count cache reads twice in `used`; ACP 1.5.0 does not. Correct only
-					// a single inference whose reconciled prompt total proves that exact discrepancy.
-					// Never subtract aggregate cache reads from a multi-inference context update.
-					const contextUsed = binding.inferences === 1 && binding.contextUsed === usage.totalTokens + usage.cacheRead
-						? usage.totalTokens
-						: binding.contextUsed;
-					activeWriter.message.usage = {
-						...usage,
-						input: binding.inferences > 1 ? binding.contextUsed : usage.input,
-						cacheRead: binding.inferences > 1 ? 0 : usage.cacheRead,
-						totalTokens: contextUsed,
-					};
-				} else activeWriter.message.usage = usage;
-				if (activeWriter.message.usage.totalTokens > 0) {
-					binding.knownContext = activeWriter.message.usage.totalTokens;
+				let activeWriter = reconcilePromptResponse(response, writerReplyText(binding.writer ?? writer));
+				dropUncommittedSeededBinding = false;
+				while (
+					binding.deliveredHeldBack.length > 0 &&
+					response.stopReason !== "cancelled" &&
+					response.stopReason !== "max_tokens" &&
+					response.stopReason !== "max_turn_requests"
+				) {
+					const drainContext = binding.latestContext ?? context;
+					const pendingHeld = heldBackMessages(drainContext, binding.deliveredHeldBack);
+					if (pendingHeld.length === 0) {
+						binding.deliveredHeldBack = [];
+						break;
+					}
+					const latestInstructions = currentSystemInstructions(drainContext);
+					const latestInstructionsFingerprint = hashText(latestInstructions);
+					const committedInstructionsFingerprint =
+						binding.deliveredInstructionsFingerprint ?? binding.instructionsFingerprint;
+					const committedInstructionsText =
+						binding.deliveredInstructionsText ?? binding.instructionsText;
+					const drainInstructionUpdate =
+						committedInstructionsFingerprint !== latestInstructionsFingerprint &&
+						!(committedInstructionsFingerprint === undefined && latestInstructions === "")
+							? formatInstructionUpdate(committedInstructionsText, latestInstructions).text
+							: undefined;
+					const drainPlan = buildHeldBackPromptParts(pendingHeld, drainInstructionUpdate, {
+						maxReconstructionTurns: this.maxReconstructionTurns,
+						...(this.maxPromptBytes !== undefined ? { maxPromptBytes: this.maxPromptBytes } : {}),
+					});
+					const adaptedDrain = adaptPromptToCapabilities(drainPlan, binding.initialize);
+					const consumedFingerprints = new Set(
+						pendingHeld.slice(0, drainPlan.consumedCount).map(messageFingerprint),
+					);
+					const previousHeldBack = binding.deliveredHeldBack;
+					const remainingHeldBack = previousHeldBack.filter((fp) => !consumedFingerprints.has(fp));
+					const preDrainDeliveredCount = binding.deliveredCount;
+					const writerBeforeDrain = binding.writer ?? writer;
+					if (hasTrailingUnseparatedText(writerBeforeDrain)) {
+						writerBeforeDrain.text("\n\n");
+					}
+					const textOffsetBeforeDrain = writerReplyText(writerBeforeDrain).length;
+					binding.deliveredHeldBack = remainingHeldBack;
+					binding.contextUsed = undefined;
+					binding.inferences = 0;
+					let restoreHeldBackOnOuterFail = false;
+					try {
+						if (adaptedDrain.seedPrompts.length > 0) {
+							dropUncommittedSeededBinding = true;
+							await this.runSeedTurns(
+								binding,
+								adaptedDrain.seedPrompts,
+								model,
+								key,
+								epoch,
+								sessionEpoch,
+								options.signal,
+							);
+							dropUncommittedSeededBinding = false;
+							if (drainInstructionUpdate !== undefined) {
+								binding.deliveredInstructionsFingerprint = latestInstructionsFingerprint;
+								binding.deliveredInstructionsText = latestInstructions;
+								binding.instructionsFingerprint = latestInstructionsFingerprint;
+								binding.instructionsText = latestInstructions;
+							}
+						}
+						response = await binding.connection.prompt(
+							{ sessionId: binding.session.sessionId, prompt: adaptedDrain.prompt },
+							options.signal,
+						);
+						if (drainInstructionUpdate !== undefined) {
+							binding.deliveredInstructionsFingerprint = latestInstructionsFingerprint;
+							binding.deliveredInstructionsText = latestInstructions;
+						}
+						const writerAfterDrain = binding.writer ?? writer;
+						const drainReplyText = writerAfterDrain === writerBeforeDrain
+							? writerReplyText(writerAfterDrain).slice(textOffsetBeforeDrain)
+							: writerReplyText(writerAfterDrain);
+						activeWriter = reconcilePromptResponse(response, drainReplyText);
+					} catch (error) {
+						if (!binding.needsReconstruction && binding.deliveredCount === preDrainDeliveredCount) {
+							restoreHeldBackOnOuterFail = true;
+						}
+						if (restoreHeldBackOnOuterFail) {
+							const failingWriter = binding.writer ?? writer;
+							failingWriter.fail(error, isAbort(error));
+							binding.deliveredHeldBack = previousHeldBack;
+							binding.heldBack = previousHeldBack;
+							binding.messageCount = binding.deliveredCount;
+							binding.historyFingerprint = binding.deliveredFingerprint;
+							if (binding.deliveredInstructionsFingerprint !== undefined) {
+								binding.instructionsFingerprint = binding.deliveredInstructionsFingerprint;
+								binding.instructionsText = binding.deliveredInstructionsText;
+							}
+							binding.expectedAssistantFingerprint = messageFingerprint(failingWriter.message);
+							this.persistBinding(binding);
+						}
+						throw error;
+					}
 				}
-				activeWriter.message.rawStopReason = response.stopReason;
+				if (onTurnAbort) options.signal?.removeEventListener("abort", onTurnAbort);
 				binding.messageCount = binding.deliveredCount;
 				binding.historyFingerprint = binding.deliveredFingerprint;
 				if (binding.deliveredInstructionsFingerprint !== undefined) {
@@ -915,6 +1026,7 @@ export class AntigravityRuntime {
 				binding.turnCompletion = undefined;
 				binding.abortRequested = false;
 				binding.writer = undefined;
+				binding.latestContext = undefined;
 				binding.deliveredInstructionsFingerprint = undefined;
 				binding.deliveredInstructionsText = undefined;
 				this.touchBinding(binding);
@@ -1182,6 +1294,7 @@ export class AntigravityRuntime {
 				deliveredInstructionsFingerprint: undefined,
 				deliveredInstructionsText: undefined,
 				deliveredHeldBack: [],
+				latestContext: undefined,
 				writer,
 				permission: undefined,
 				pendingTools: new Map(),
@@ -1575,6 +1688,20 @@ function endSlice(binding: Binding, writer: PiEventWriter, reason: "stop" | "len
 		writer.message.usage.totalTokens = binding.knownContext;
 	}
 	writer.done(reason);
+}
+
+function writerReplyText(writer: PiEventWriter): string {
+	return writer.message.content.map((block) => (block.type === "text" ? block.text : "")).join("");
+}
+
+function hasTrailingUnseparatedText(writer: PiEventWriter): boolean {
+	for (let index = writer.message.content.length - 1; index >= 0; index--) {
+		const block = writer.message.content[index];
+		if (block?.type === "text" && block.text.length > 0) {
+			return !block.text.endsWith("\n");
+		}
+	}
+	return false;
 }
 
 function adaptPromptToCapabilities(parts: PromptParts, initialize: InitializeResponse): PromptParts {

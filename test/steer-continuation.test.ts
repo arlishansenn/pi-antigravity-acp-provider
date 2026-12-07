@@ -85,7 +85,7 @@ describe("mid-turn steer arriving in the same continuation as tool or permission
 		expect(acpPrompts()[1]).not.toContain(STEER);
 	});
 
-	it("holds a steer that rides with a permission-only answer for the next prompt and delivers it once", async () => {
+	it("automatically drains a steer that rides with a permission-only answer in the same turn and never resends it", async () => {
 		const { runtime, acpPrompts, acpLedger } = setup();
 		const options = { sessionId: "steer-perm", apiKey: "test-key" };
 		const first = await drain(runtime.stream(model, { tools, messages: [user("use permission", 1)] }, options));
@@ -94,22 +94,21 @@ describe("mid-turn steer arriving in the same continuation as tool or permission
 		if (!permission) throw new Error(`expected a permission call, got ${JSON.stringify(first.content)}`);
 
 		const beforeSteer = [user("use permission", 1), first, allow(permission)];
-		const steer = user(STEER, 4);
+		const steer = user(`${STEER} DRAIN_ECHO`, 4);
 		const continued = await drain(runtime.stream(model, { tools, messages: [...beforeSteer, steer] }, options));
 		expect(continued.stopReason).toBe("stop");
 		expect(acpEcho(continued)).toContain("Decision: selected");
+		expect(acpEcho(continued).split(STEER)).toHaveLength(2);
+		expect(acpPrompts()).toHaveLength(2);
+		expect(acpPrompts()[1]).toContain("# Pi messages received during the previous Antigravity turn");
+		expect(acpPrompts()[1]?.split(STEER)).toHaveLength(2);
+		expect(acpPrompts()[1]).not.toContain("Decision: selected");
 		expect(acpLedger("steer-perm")).toBe([...beforeSteer, steer].length);
 
 		const next = await drain(runtime.stream(model, { tools, messages: [...beforeSteer, steer, continued, user("next turn", 5)] }, options));
 		expect(next.stopReason).toBe("stop");
-		expect(acpPrompts()).toHaveLength(2);
-		expect(acpPrompts()[1]?.split(STEER)).toHaveLength(2);
-		expect(acpPrompts()[1]).toContain("next turn");
-		expect(acpPrompts()[1]).not.toContain(acpEcho(continued));
-
-		const later = await drain(runtime.stream(model, { tools, messages: [...beforeSteer, steer, continued, user("next turn", 5), next, user("later", 6)] }, options));
-		expect(later.stopReason).toBe("stop");
-		expect(acpPrompts()[2]).toContain("later");
+		expect(acpPrompts()).toHaveLength(3);
+		expect(acpPrompts()[2]).toContain("next turn");
 		expect(acpPrompts()[2]).not.toContain(STEER);
 	});
 
@@ -145,27 +144,47 @@ describe("mid-turn steer arriving in the same continuation as tool or permission
 		expect(secondEcho).toBe("echo-1");
 	});
 
-	it("delivers a steer held back behind two permission answers once, without the model's own turn", async () => {
+	it("automatically drains a steer held back behind two permission answers in the same turn, without the model's own output", async () => {
 		const { runtime, acpPrompts } = setup();
 		const options = { sessionId: "steer-perm-chain", apiKey: "test-key" };
 		const request = user("permission chain", 1);
 		const first = await drain(runtime.stream(model, { tools, messages: [request] }, options));
 		const firstPermission = calls(first).find((call) => call.name === PERMISSION_TOOL_NAME)!;
-		const steer = user(STEER, 3);
+		const steer = user(`${STEER} DRAIN_ECHO`, 3);
 		const second = await drain(runtime.stream(model, { tools, messages: [request, first, allow(firstPermission), steer] }, options));
 		expect(acpEcho(second)).toBe("P1:selected");
 		expect(second.stopReason).toBe("toolUse");
 		const secondPermission = calls(second).find((call) => call.name === PERMISSION_TOOL_NAME)!;
 		const third = await drain(runtime.stream(model, { tools, messages: [request, first, allow(firstPermission), steer, second, allow(secondPermission)] }, options));
-		expect(acpEcho(third)).toBe("P2:selected");
 		expect(third.stopReason).toBe("stop");
+		expect(acpEcho(third)).toContain("P2:selected");
+		expect(acpEcho(third).split(STEER)).toHaveLength(2);
+		expect(acpPrompts()).toHaveLength(2);
+		expect(acpPrompts()[1]?.split(STEER)).toHaveLength(2);
+		for (const own of ["P1:selected", "P2:selected", "Allowed"]) expect(acpPrompts()[1]).not.toContain(own);
 
 		const next = await drain(runtime.stream(model, { tools, messages: [request, first, allow(firstPermission), steer, second, allow(secondPermission), third, user("next turn", 5)] }, options));
 		expect(next.stopReason).toBe("stop");
+		expect(acpPrompts()).toHaveLength(3);
+		expect(acpPrompts()[2]).toContain("next turn");
+		expect(acpPrompts()[2]).not.toContain(STEER);
+	});
+
+	it("lets the automatic held-back drain prompt call a Pi tool before completing the turn", async () => {
+		const { runtime, acpPrompts } = setup();
+		const options = { sessionId: "steer-perm-drain-tool", apiKey: "test-key" };
+		const first = await drain(runtime.stream(model, { tools, messages: [user("use permission", 1)] }, options));
+		const permission = calls(first).find((call) => call.name === PERMISSION_TOOL_NAME)!;
+		const beforeSteer = [user("use permission", 1), first, allow(permission)];
+		const steer = user(`${STEER} DRAIN_CALL_TOOL`, 4);
+		const drainCall = await drain(runtime.stream(model, { tools, messages: [...beforeSteer, steer] }, options));
+		expect(drainCall.stopReason).toBe("toolUse");
+		const echo = calls(drainCall).find((call) => call.name === "echo")!;
+		const completed = await drain(runtime.stream(model, { tools, messages: [...beforeSteer, steer, drainCall, result(echo, "drain-tool-out", 5)] }, options));
+		expect(completed.stopReason).toBe("stop");
+		expect(acpEcho(completed)).toContain("drain-tool-out");
+		expect(acpEcho(completed).split(STEER)).toHaveLength(2);
 		expect(acpPrompts()).toHaveLength(2);
-		expect(acpPrompts()[1]?.split(STEER)).toHaveLength(2);
-		expect(acpPrompts()[1]).toContain("next turn");
-		for (const own of ["P1:selected", "P2:selected", "Allowed"]) expect(acpPrompts()[1]).not.toContain(own);
 	});
 
 	it("delivers a steer held back behind two permission answers with the next tool result, once", async () => {
@@ -205,34 +224,36 @@ describe("mid-turn steer arriving in the same continuation as tool or permission
 		expect(acpPrompts()[1]).toContain(STEER);
 	});
 
-	it("sends a held-back steer once when Pi retries without a new user message", async () => {
+	it("preserves a held-back steer when the automatic drain fails, and sends it once on either auto-retry or manual follow-up", async () => {
 		const { runtime, acpPrompts } = setup();
 		const options = { sessionId: "steer-retry", apiKey: "test-key" };
 		const first = await drain(runtime.stream(model, { tools, messages: [user("use permission", 1)] }, options));
 		const permission = calls(first).find((call) => call.name === PERMISSION_TOOL_NAME)!;
 		const beforeSteer = [user("use permission", 1), first, allow(permission)];
-		const steer = user(STEER, 4);
-		const continued = await drain(runtime.stream(model, { tools, messages: [...beforeSteer, steer] }, options));
-		expect(continued.stopReason).toBe("stop");
-		const retry = await drain(runtime.stream(model, { tools, messages: [...beforeSteer, steer] }, options));
+		const steer = user(`${STEER} DRAIN_FAIL_ONCE`, 4);
+		const failedDrain = await drain(runtime.stream(model, { tools, messages: [...beforeSteer, steer] }, options));
+		expect(failedDrain.stopReason).toBe("error");
+		const retry = await drain(runtime.stream(model, { tools, messages: [...beforeSteer, steer, failedDrain, user("retry after failure", 5)] }, options));
 		expect(retry.stopReason).toBe("stop");
-		expect(acpPrompts()).toHaveLength(2);
-		expect(acpPrompts()[1]?.split(STEER)).toHaveLength(2);
+		expect(acpPrompts()).toHaveLength(3);
+		expect(acpPrompts()[2]?.split(STEER)).toHaveLength(2);
+		expect(acpPrompts()[2]).not.toContain("Decision: selected");
 	});
 
-	it("sends a held-back steer once on retry even when an earlier user message has the same text", async () => {
+	it("sends a held-back steer once on retry after a failed drain even when an earlier user message has the same text", async () => {
 		const { runtime, acpPrompts } = setup();
 		const options = { sessionId: "steer-retry-duplicate", apiKey: "test-key" };
-		const earlier = user("SAME_TEXT", 0);
+		const duplicateText = "SAME_TEXT DRAIN_FAIL_ONCE";
+		const earlier = user(duplicateText, 0);
 		const request = user("use permission", 1);
 		const first = await drain(runtime.stream(model, { tools, messages: [earlier, request] }, options));
 		const permission = calls(first).find((call) => call.name === PERMISSION_TOOL_NAME)!;
 		const beforeSteer = [earlier, request, first, allow(permission)];
-		const steer = user("SAME_TEXT", 4);
-		const continued = await drain(runtime.stream(model, { tools, messages: [...beforeSteer, steer] }, options));
-		expect(continued.stopReason).toBe("stop");
+		const steer = user(duplicateText, 4);
+		const failedDrain = await drain(runtime.stream(model, { tools, messages: [...beforeSteer, steer] }, options));
+		expect(failedDrain.stopReason).toBe("error");
 		const retry = await drain(runtime.stream(model, { tools, messages: [...beforeSteer, steer] }, options));
 		expect(retry.stopReason).toBe("stop");
-		expect(acpPrompts()[1]?.split("SAME_TEXT")).toHaveLength(2);
+		expect(acpPrompts()[2]?.split("SAME_TEXT")).toHaveLength(2);
 	});
 });
