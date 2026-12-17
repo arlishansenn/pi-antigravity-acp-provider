@@ -4,11 +4,13 @@ This directory is the maintained source for verifying the user-facing behavior o
 
 | Feature | Entry point | Status |
 | --- | --- | --- |
-| [Model turn](model-turn.md) | `pi -p --model antigravity-acp/<id> "..."` | protocol-level only (`npm run test:live`) |
+| [Google ACP invocation compliance](agy-google-compliance.md) | `agy_acp_server.par` integrity, process argv, dual-proxy network boundary, warm reuse | driven by `verify.sh doctor` + `verify.sh agy-compliance` |
+| [Model turn](model-turn.md) | `pi -p --model antigravity-acp/<id> "..."` | driven by `verify.sh agy-compliance` + `npm run test:live` |
 | [Pi tool bridge](tool-bridge.md) | a Pi tool the model calls | driven by `verify.sh steer-tool` |
 | [Mid-turn steer](mid-turn-steer.md) | a steer message arriving with a tool result | driven by `verify.sh steer-tool` |
 | [Permission broker](permission-broker.md) | `antigravity_acp_permission` tool call | protocol-level only (`test/steer-continuation.test.ts`) |
 | [Session restore](session-restore.md) | `pi --continue` after a restart | protocol-level only (`test/session-store*.test.ts`) |
+| [Warm session health & reset](warm-session-health.md) | native PDF `view_file` rotation and `/antigravity-acp reset` | driven by `verify.sh warm-pdf-reset` |
 | [Upstream failures](upstream-failures.md) | a backend, network, or sign-in failure | driven by `fault-run.sh` |
 
 ## Baseline preconditions

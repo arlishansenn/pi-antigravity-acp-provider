@@ -161,7 +161,11 @@ for await (const line of rl) {
 		// agy writes a conversation store per new session; opt-in, and only under an explicit GEMINI_HOME.
 		const conversations = process.env.FAKE_AGENT_CONVERSATIONS && process.env.GEMINI_HOME?.trim()
 			? path.join(process.env.GEMINI_HOME, "antigravity-acp", "conversations") : undefined;
-		const sessionId = conversations && process.env.FAKE_AGENT_CONVERSATIONS === "uuid" ? randomUUID() : "fake-session";
+		const sessionId =
+			(conversations && process.env.FAKE_AGENT_CONVERSATIONS === "uuid") ||
+			process.env.FAKE_AGENT_SESSION_ID_MODE === "uuid"
+				? randomUUID()
+				: "fake-session";
 		if (conversations) {
 			fs.mkdirSync(conversations, { recursive: true });
 			for (const suffix of [".db", ".db-shm", ".db-wal"]) fs.writeFileSync(path.join(conversations, sessionId + suffix), "");
@@ -430,8 +434,49 @@ for await (const line of rl) {
 			}).catch(() => undefined);
 			continue;
 		}
-		if (scenario === "resource-exhausted" || scenario === "upstream-unavailable") {
-			const isUnavailable = scenario === "upstream-unavailable";
+		const activeRequestText = text.includes("# Current Pi user request\n")
+			? text.split("# Current Pi user request\n").at(-1)?.trim() ?? text
+			: text;
+		if (!continuing && activeRequestText.startsWith("native-view-file ")) {
+			const [, modeArg = "ok", filePath = "/tmp/probe.pdf", ...rest] = activeRequestText.split(" ");
+			const reply = rest.join(" ") || "VIEWED";
+			const title = modeArg === "mcp-read" ? "Running call_mcp_tool" : "Running view_file";
+			const finalStatus = modeArg === "failed" ? "failed" : "completed";
+			notify({
+				sessionUpdate: "tool_call",
+				toolCallId: "vf-1",
+				title,
+				kind: "read",
+				status: "in_progress",
+				locations: [{ path: filePath }],
+				rawInput: { file_path: filePath, start_line: 0, end_line: 799 },
+			});
+			notify({
+				sessionUpdate: "tool_call_update",
+				toolCallId: "vf-1",
+				status: finalStatus,
+				rawOutput: `View ${path.basename(filePath)}`,
+			});
+			usageUpdate(14266);
+			notify({ sessionUpdate: "agent_message_chunk", content: { type: "text", text: reply } });
+			send({ jsonrpc: "2.0", id, result: { stopReason: "end_turn" } });
+			continue;
+		}
+		if (!continuing && activeRequestText.startsWith("slow-infer ")) {
+			const delayMs = Number(/slow-infer (\d+)/u.exec(activeRequestText)?.[1] ?? 50);
+			const steps = Number(/steps (\d+)/u.exec(activeRequestText)?.[1] ?? 1);
+			void (async () => {
+				for (let step = 0; step < steps; step += 1) {
+					await new Promise((resolve) => setTimeout(resolve, delayMs));
+					usageUpdate(1600 + step * 100);
+				}
+				notify({ sessionUpdate: "agent_message_chunk", content: { type: "text", text: "SLOW_DONE" } });
+				send({ jsonrpc: "2.0", id, result: { stopReason: "end_turn" } });
+			})().catch(() => undefined);
+			continue;
+		}
+		if (scenario === "resource-exhausted" || scenario === "upstream-unavailable" || (!continuing && text.includes("trigger-502"))) {
+			const isUnavailable = scenario === "upstream-unavailable" || (!continuing && text.includes("trigger-502"));
 			const priorInits = process.env.FAKE_AGENT_LOG_FILE && fs.existsSync(process.env.FAKE_AGENT_LOG_FILE)
 				? fs.readFileSync(process.env.FAKE_AGENT_LOG_FILE, "utf8").split("\n").filter((entry) => entry.includes('"method":"initialize"')).length
 				: 1;
