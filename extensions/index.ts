@@ -221,10 +221,39 @@ export function registerAntigravityAcp(pi: ExtensionAPI, connectionFactory?: Ant
 				ctx.ui.notify(`Antigravity tool activity: ${requested}`, "info");
 				return;
 			}
+			if (command === "reset" || command.startsWith("reset ")) {
+				const requested = command.slice("reset".length).trim().toLowerCase();
+				if (requested === "--all" || requested === "all") {
+					const result = await runtime.resetAllSessions();
+					ctx.ui.notify(
+						`Reset all Antigravity ACP warm sessions (closedBindings=${result.closedBindings} clearedSaved=${result.clearedSaved}). Pi conversation history and Google login are intact.`,
+						"info",
+					);
+					return;
+				}
+				if (requested) {
+					ctx.ui.notify("Usage: /antigravity-acp reset [--all]", "warning");
+					return;
+				}
+				const result = await runtime.resetSession(ctx.sessionManager.getSessionId());
+				if (result.closedActive || result.removedSaved) {
+					const previous = result.previousSessionId ? ` previousSession=${result.previousSessionId}` : "";
+					ctx.ui.notify(
+						`Antigravity ACP warm session reset (closedActive=${result.closedActive} removedSaved=${result.removedSaved}${previous}). Pi conversation history and Google login are intact; the next turn will open a fresh ACP session.`,
+						"info",
+					);
+				} else {
+					ctx.ui.notify(
+						"No active or saved Antigravity ACP warm session found for this Pi session. Pi conversation history and Google login are intact.",
+						"info",
+					);
+				}
+				return;
+			}
 			const verbose = command === "doctor --verbose";
 			if (command !== "doctor" && command !== "status" && !verbose) {
 				ctx.ui.notify(
-					"Usage: /antigravity-acp [setup|doctor|status|quota|update|updates|logout|account|qualify|permissions|tool-activity]",
+					"Usage: /antigravity-acp [setup|doctor|status|quota|reset|update|updates|logout|account|qualify|permissions|tool-activity]",
 					"warning",
 				);
 				return;
@@ -239,6 +268,9 @@ export function registerAntigravityAcp(pi: ExtensionAPI, connectionFactory?: Ant
 			const auth = inspectAntigravityAuth();
 			const setup = inspectRuntimeSetup();
 			const update = await checkAntigravityAcpUpdate().catch(() => undefined);
+			const rotationSummary = snapshot.rotations.total === 0
+				? "Warm-session rotations: 0"
+				: `Warm-session rotations: ${snapshot.rotations.total} (${snapshot.rotations.entries.map((item) => `${item.key} count=${item.count} reason=${item.lastReason} session=${item.lastSessionId} at=${item.lastRotatedAt}`).join("; ")})`;
 			ctx.ui.notify(
 				[
 					`Antigravity ACP provider ${PACKAGE_VERSION}`,
@@ -249,9 +281,11 @@ export function registerAntigravityAcp(pi: ExtensionAPI, connectionFactory?: Ant
 					`Requested permission mode: ${permissionModeLabel(snapshot.permissionMode)}`,
 					`Tool activity mode: ${snapshot.toolActivityMode}`,
 					`Active bindings: ${snapshot.bindings}`,
+					rotationSummary,
 					formatMetrics(snapshot.metrics),
 					...snapshot.processes.flatMap((item) => [
-						`• pid=${item.pid ?? "?"} generation=${item.generation} model=${item.modelId} confirmedMode=${item.confirmedPermissionMode} alive=${item.alive} restored=${item.restored} agent=${item.agentVersion ?? "?"} mcpHttp=${item.mcpHttp} permission=${item.waitingForPermission} tools=${item.waitingForTools} ignoredStdoutNoise=${item.ignoredStdoutNoiseLines}`,
+						`• pid=${item.pid ?? "?"} generation=${item.generation} session=${item.sessionId} model=${item.modelId} confirmedMode=${item.confirmedPermissionMode} alive=${item.alive} restored=${item.restored} agent=${item.agentVersion ?? "?"} mcpHttp=${item.mcpHttp} permission=${item.waitingForPermission} tools=${item.waitingForTools} ignoredStdoutNoise=${item.ignoredStdoutNoiseLines}`,
+						`  inference health: steps=${item.health.inferences} lastMs=${item.health.lastInferenceMs ?? "none"} recentMs=[${item.health.recentInferenceMs.join(",")}] maxMs=${item.health.maxInferenceMs ?? "none"} slowStreak=${item.health.consecutiveSlowInferences} pollution=${item.health.pollution ?? "none"}${item.health.pendingRotation ? " pendingRotation=true" : ""}`,
 						`  omitted Pi tools: ${item.omittedTools.length ? item.omittedTools.map((tool) => `${tool.name} (${tool.reason})`).join("; ") : "none"}`,
 						...(verbose && item.stderrTail ? [`  stderr (redacted): ${item.stderrTail}`] : []),
 					]),

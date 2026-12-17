@@ -28,6 +28,16 @@ import {
 import { AntigravityAcpConnection, type AntigravityConnectionOptions } from "./acp/connection.js";
 import { abortError, AntigravityAcpError, errorMessage } from "./acp/errors.js";
 import { quotaExhaustion } from "./acp/quota.js";
+import {
+	BindingHealthMonitor,
+	SessionRotationLedger,
+	evaluatePromptError,
+	evaluateTurnEnd,
+	resolveSessionHealthPolicy,
+	type BindingHealthSnapshot,
+	type RotationLedgerSnapshot,
+	type SessionHealthPolicy,
+} from "./acp/session-health.js";
 import { AcpSessionStore } from "./acp/session-store.js";
 import { sessionModels, sessionModes, type AcpModelInfo, type AcpNewSessionResponse, type SessionState } from "./acp/session-state.js";
 import { parseUsageQuota, type AntigravityQuotaSnapshot } from "./acp/usage-quota.js";
@@ -144,6 +154,7 @@ interface Binding {
 	abortRequested: boolean;
 	piSessionId: string | undefined;
 	restored: boolean;
+	health: BindingHealthMonitor;
 	lastUsedAt: number;
 	lastUsedSeq: number;
 }
@@ -172,6 +183,10 @@ export interface AntigravityRuntimeOptions {
 	toolActivityMode?: ToolActivityMode;
 	maxReconstructionTurns?: number;
 	maxPromptBytes?: number;
+	slowInferenceThresholdMs?: number;
+	slowInferenceStreak?: number;
+	rotationCooldownMs?: number;
+	now?: () => number;
 }
 
 export interface RuntimeSnapshot {
@@ -179,6 +194,7 @@ export interface RuntimeSnapshot {
 	permissionMode: PermissionMode;
 	toolActivityMode: ToolActivityMode;
 	metrics: ReturnType<RuntimeMetrics["snapshot"]>;
+	rotations: RotationLedgerSnapshot;
 	processes: Array<{
 		key: string;
 		pid?: number;
@@ -194,6 +210,7 @@ export interface RuntimeSnapshot {
 		mcpHttp: boolean;
 		restored: boolean;
 		ignoredStdoutNoiseLines: number;
+		health: BindingHealthSnapshot;
 		stderrTail?: string;
 	}>;
 }
@@ -223,6 +240,9 @@ export class AntigravityRuntime {
 	private readonly idleMs: number;
 	private readonly maxReconstructionTurns: number;
 	private readonly maxPromptBytes: number | undefined;
+	private readonly healthPolicy: SessionHealthPolicy;
+	private readonly now: () => number;
+	private readonly rotationLedger = new SessionRotationLedger();
 	private readonly metrics = new RuntimeMetrics();
 	private permissionMode: PermissionMode;
 	private toolActivityMode: ToolActivityMode;
@@ -247,6 +267,12 @@ export class AntigravityRuntime {
 			positiveInt(options?.maxReconstructionTurns ?? process.env.PI_ANTIGRAVITY_MAX_RECONSTRUCTION_TURNS, DEFAULT_MAX_RECONSTRUCTION_TURNS, 1),
 		);
 		this.maxPromptBytes = options?.maxPromptBytes;
+		this.healthPolicy = resolveSessionHealthPolicy({
+			slowInferenceThresholdMs: options?.slowInferenceThresholdMs,
+			slowInferenceStreak: options?.slowInferenceStreak,
+			rotationCooldownMs: options?.rotationCooldownMs,
+		});
+		this.now = options?.now ?? Date.now;
 	}
 
 	stream(model: AntigravityModel, context: Context, options: SimpleStreamOptions = {}): PiEventWriter {
@@ -476,6 +502,7 @@ export class AntigravityRuntime {
 	async logout(): Promise<void> {
 		await this.closeBindings();
 		this.quotaCache = undefined;
+		this.rotationLedger.clear();
 		this.sessionStore?.clear();
 		clearAntigravityCredentials();
 	}
@@ -536,6 +563,7 @@ export class AntigravityRuntime {
 					mcpHttp: binding.initialize.agentCapabilities?.mcpCapabilities?.http === true,
 					restored: binding.restored,
 					ignoredStdoutNoiseLines: binding.connection.process.ignoredStdoutNoiseLines,
+					health: binding.health.snapshot(binding.needsReconstruction),
 					...(includeStderr ? { stderrTail: binding.connection.process.stderrTail } : {}),
 				};
 			}),
@@ -545,6 +573,7 @@ export class AntigravityRuntime {
 			permissionMode: this.permissionMode,
 			toolActivityMode: this.toolActivityMode,
 			metrics: this.metrics.snapshot(),
+			rotations: this.rotationLedger.snapshot(),
 			processes,
 		};
 	}
@@ -561,18 +590,54 @@ export class AntigravityRuntime {
 		this.queues.delete(key);
 		const binding = await this.bindings.get(key)?.catch(() => undefined);
 		if (!binding) return;
-		const completion = binding.turnCompletion;
-		if (completion) {
-			abortTurn(binding);
-			void binding.connection.cancel(binding.session.sessionId).catch(() => undefined);
-			let timer: ReturnType<typeof setTimeout> | undefined;
-			await Promise.race([completion, new Promise<void>((resolve) => {
-				timer = setTimeout(resolve, 1_500);
-				timer.unref?.();
-			})]);
-			clearTimeout(timer);
-		}
+		await cancelActiveBindingTurn(binding);
 		await this.dropBinding(key, binding, false);
+	}
+
+	/** Closes one Pi session's warm ACP binding and removes its saved mapping without touching credentials. */
+	async resetSession(
+		piSessionId?: string,
+	): Promise<{ closedActive: boolean; removedSaved: boolean; previousSessionId?: string }> {
+		if (!piSessionId) return { closedActive: false, removedSaved: false };
+		const key = `sid:${piSessionId}`;
+		this.bumpSessionEpoch(key);
+		this.queues.delete(key);
+		const binding = await this.bindings.get(key)?.catch(() => undefined);
+		const saved = this.sessionStore?.get(piSessionId);
+		const previousSessionId = binding?.session.sessionId ?? saved?.acpSessionId;
+		let closedActive = false;
+		if (binding) {
+			closedActive = true;
+			await cancelActiveBindingTurn(binding);
+			await this.dropBinding(key, binding, true);
+		}
+		const hadSaved = saved !== undefined || this.sessionStore?.get(piSessionId) !== undefined;
+		this.sessionStore?.remove(piSessionId);
+		const removedSaved = hadSaved;
+		if (closedActive || removedSaved) {
+			this.rotationLedger.record(key, {
+				now: this.now(),
+				reason: "manual-reset",
+				sessionId: previousSessionId ?? "none",
+				updateCooldown: false,
+			});
+		}
+		return {
+			closedActive,
+			removedSaved,
+			...(previousSessionId ? { previousSessionId } : {}),
+		};
+	}
+
+	/** Closes every active warm ACP binding and clears saved session mappings without touching credentials. */
+	async resetAllSessions(): Promise<{ closedBindings: number; clearedSaved: boolean }> {
+		const closedBindings = this.bindings.size;
+		this.queues.clear();
+		await this.closeBindings();
+		this.rotationLedger.clear();
+		const clearedSaved = this.sessionStore !== undefined;
+		this.sessionStore?.clear();
+		return { closedBindings, clearedSaved };
 	}
 
 	private async closeBindings(): Promise<void> {
@@ -885,10 +950,12 @@ export class AntigravityRuntime {
 					currentWriter.message.rawStopReason = promptResponse.stopReason;
 					return currentWriter;
 				};
+				binding.health.onPromptStart(this.now());
 				let response = await binding.connection.prompt(
 					{ sessionId: binding.session.sessionId, prompt: parts.prompt },
 					options.signal,
 				);
+				binding.health.onPromptEnd(this.now());
 				let activeWriter = reconcilePromptResponse(response, writerReplyText(binding.writer ?? writer));
 				dropUncommittedSeededBinding = false;
 				while (
@@ -956,10 +1023,12 @@ export class AntigravityRuntime {
 							}
 						}
 						if (binding.abortRequested) throw abortError();
+						binding.health.onPromptStart(this.now());
 						response = await binding.connection.prompt(
 							{ sessionId: binding.session.sessionId, prompt: adaptedDrain.prompt },
 							options.signal,
 						);
+						binding.health.onPromptEnd(this.now());
 						if (drainInstructionUpdate !== undefined) {
 							binding.deliveredInstructionsFingerprint = latestInstructionsFingerprint;
 							binding.deliveredInstructionsText = latestInstructions;
@@ -970,6 +1039,7 @@ export class AntigravityRuntime {
 							: writerReplyText(writerAfterDrain);
 						activeWriter = reconcilePromptResponse(response, drainReplyText);
 					} catch (error) {
+						binding.health.onPromptEnd(this.now(), { recordFallback: false });
 						if (
 							!dropUncommittedSeededBinding &&
 							!binding.needsReconstruction &&
@@ -1001,6 +1071,18 @@ export class AntigravityRuntime {
 				binding.expectedAssistantFingerprint = messageFingerprint(activeWriter.message);
 				binding.heldBack = binding.deliveredHeldBack;
 				turnCommitted = true;
+				const turnNow = this.now();
+				const turnDecision = response.stopReason === "cancelled"
+					? { rotate: false as const }
+					: evaluateTurnEnd(binding.health, this.rotationLedger.get(key), turnNow, this.healthPolicy);
+				if (turnDecision.rotate) {
+					this.rotationLedger.record(key, {
+						now: turnNow,
+						reason: turnDecision.reason,
+						sessionId: binding.session.sessionId,
+					});
+					binding.needsReconstruction = true;
+				}
 				this.persistBinding(binding);
 				switch (response.stopReason) {
 					case "cancelled":
@@ -1013,13 +1095,33 @@ export class AntigravityRuntime {
 						endSlice(binding, activeWriter, "stop");
 				}
 			} catch (error) {
+				binding.health.onPromptEnd(this.now(), { recordFallback: false });
 				if ((binding.permission || binding.pendingTools.size > 0) && (binding.writer ?? writer).finished) {
 					this.commitProgress(binding, (binding.writer ?? writer).message);
 					turnCommitted = true;
 				}
 				if (isAbort(error) || binding.abortRequested) abortTurn(binding);
+				const errorNow = this.now();
+				const errorDecision = !dropUncommittedSeededBinding
+					? evaluatePromptError(
+						error,
+						{ messageCount: binding.messageCount },
+						binding.health,
+						this.rotationLedger.get(key),
+						errorNow,
+						this.healthPolicy,
+					)
+					: { rotate: false as const };
 				// Never leave a half-seeded ACP session alive for a retry to double-seed or reuse stale seed state.
 				if (dropUncommittedSeededBinding && !turnCommitted) {
+					await this.dropBinding(key, binding, true);
+				} else if (errorDecision.rotate) {
+					this.rotationLedger.record(key, {
+						now: errorNow,
+						reason: errorDecision.reason,
+						sessionId: binding.session.sessionId,
+					});
+					binding.needsReconstruction = true;
 					await this.dropBinding(key, binding, true);
 				} else if (isConnectionDead(binding.connection)) {
 					await this.dropBinding(key, binding);
@@ -1039,6 +1141,9 @@ export class AntigravityRuntime {
 				binding.deliveredInstructionsFingerprint = undefined;
 				binding.deliveredInstructionsText = undefined;
 				this.touchBinding(binding);
+				if (persistent && turnCommitted && binding.needsReconstruction) {
+					await this.dropBinding(key, binding, true);
+				}
 				release();
 				if (this.queues.get(key) === queue) this.queues.delete(key);
 				if (!persistent) await this.dropBinding(key, binding);
@@ -1318,6 +1423,7 @@ export class AntigravityRuntime {
 				abortRequested: false,
 				piSessionId,
 				restored,
+				health: new BindingHealthMonitor(this.healthPolicy),
 				lastUsedAt: Date.now(),
 				lastUsedSeq: ++this.usageSeq,
 			};
@@ -1356,7 +1462,10 @@ export class AntigravityRuntime {
 
 	private persistBinding(binding: Binding): void {
 		if (!binding.piSessionId) return;
-		if (binding.needsReconstruction) { this.sessionStore?.remove(binding.piSessionId); return; }
+		if (binding.needsReconstruction || binding.health.hasPendingRotation()) {
+			this.sessionStore?.remove(binding.piSessionId);
+			return;
+		}
 		this.sessionStore?.save({
 			piSessionId: binding.piSessionId,
 			acpSessionId: binding.session.sessionId,
@@ -1403,11 +1512,26 @@ export class AntigravityRuntime {
 			});
 		}
 		return new Promise<CallToolResult>((resolve) => {
+			const workId = `mcp:${invocation.id}`;
 			let release: (() => void) | undefined;
+			let ended = false;
+			const endWork = () => {
+				if (ended) return;
+				ended = true;
+				binding.health?.onWorkEnd(workId, this.now());
+			};
 			try {
+				binding.health?.onWorkStart(workId, this.now());
 				release = binding.connection.holdPromptWatchdog(binding.session.sessionId);
 				const held = release;
-				binding.pendingTools.set(invocation.id, { invocation, resolve: (result) => { held(); resolve(result); } });
+				binding.pendingTools.set(invocation.id, {
+					invocation,
+					resolve: (result) => {
+						endWork();
+						held();
+						resolve(result);
+					},
+				});
 				// End the slice that received this call; by the time the timer fires Pi may already
 				// be streaming the continuation through a newer writer.
 				batchWriter.toolCall(invocation.id, invocation.name, invocation.arguments);
@@ -1420,6 +1544,7 @@ export class AntigravityRuntime {
 				binding.toolBatchTimer.unref();
 			} catch {
 				binding.pendingTools.delete(invocation.id);
+				endWork();
 				release?.();
 				resolve({ content: [{ type: "text", text: "Pi could not accept the tool call" }], isError: true });
 			}
@@ -1443,14 +1568,23 @@ export class AntigravityRuntime {
 			return Promise.resolve({ outcome: { outcome: "cancelled" } });
 		}
 		const id = crypto.randomUUID();
+		const workId = `perm:${id}`;
 		return new Promise<RequestPermissionResponse>((resolve) => {
+			let settled = false;
+			const finish = (response: RequestPermissionResponse) => {
+				if (settled) return;
+				settled = true;
+				binding.health?.onWorkEnd(workId, this.now());
+				resolve(response);
+			};
+			binding.health?.onWorkStart(workId, this.now());
 			const timer = setTimeout(() => {
 				if (binding.permission?.id !== id) return;
 				binding.permission = undefined;
-				resolve({ outcome: { outcome: "cancelled" } });
+				finish({ outcome: { outcome: "cancelled" } });
 			}, PERMISSION_TIMEOUT_MS);
 			timer.unref();
-			binding.permission = { id, request, resolve, timer };
+			binding.permission = { id, request, resolve: finish, timer };
 			try {
 				binding.writer?.toolCall(id, PERMISSION_TOOL_NAME, { requestId: id });
 				// This ends the slice, including any Pi tool calls still in the batching window.
@@ -1460,7 +1594,7 @@ export class AntigravityRuntime {
 			} catch {
 				clearTimeout(timer);
 				if (binding.permission?.id === id) binding.permission = undefined;
-				resolve({ outcome: { outcome: "cancelled" } });
+				finish({ outcome: { outcome: "cancelled" } });
 			}
 		});
 	}
@@ -1482,6 +1616,7 @@ export class AntigravityRuntime {
 			}
 			return;
 		}
+		binding.health.onSessionUpdate(notification.update, this.now());
 		if (!binding.writer) return;
 		for (const activity of mapSessionUpdate(notification)) {
 			if (activity.type === "text") binding.writer.text(activity.delta);
@@ -1507,9 +1642,15 @@ export class AntigravityRuntime {
 		this.syncIdleCleanupTimer();
 		const entryPromise = this.bindingPromises.get(binding);
 		const current = this.bindings.get(key);
-		if (current && (entryPromise ? entryPromise === current : (await current.catch(() => undefined)) === binding && this.bindings.get(key) === current)) {
-			if (removeSaved && binding.piSessionId) this.sessionStore?.remove(binding.piSessionId);
+		const isCurrent = current !== undefined && (entryPromise
+			? entryPromise === current
+			: (await current.catch(() => undefined)) === binding && this.bindings.get(key) === current);
+		if (isCurrent) {
 			this.bindings.delete(key);
+		}
+		// process.exited may have already deleted the map entry on 502/timeout; still remove the poisoned saved mapping.
+		if (removeSaved && binding.piSessionId && (isCurrent || current === undefined)) {
+			this.sessionStore?.remove(binding.piSessionId);
 		}
 		cancelPermission(binding);
 		cancelPiTools(binding, "Antigravity session closed before Pi returned the tool result");
@@ -1560,7 +1701,11 @@ export class AntigravityRuntime {
 			const expired = [...this.resolvedBindings].filter(
 				(binding) => this.isBindingIdle(binding) && now - binding.lastUsedAt >= this.idleMs,
 			);
-			await Promise.all(expired.map((binding) => this.dropBinding(binding.key, binding, false)));
+			await Promise.all(
+				expired.map((binding) =>
+					this.dropBinding(binding.key, binding, binding.needsReconstruction || binding.health.hasPendingRotation()),
+				),
+			);
 		});
 	}
 
@@ -1572,7 +1717,11 @@ export class AntigravityRuntime {
 				.filter((binding) => this.isBindingIdle(binding))
 				.sort((left, right) => left.lastUsedAt - right.lastUsedAt || left.lastUsedSeq - right.lastUsedSeq)
 				.slice(0, excess);
-			await Promise.all(candidates.map((binding) => this.dropBinding(binding.key, binding, false)));
+			await Promise.all(
+				candidates.map((binding) =>
+					this.dropBinding(binding.key, binding, binding.needsReconstruction || binding.health.hasPendingRotation()),
+				),
+			);
 		});
 	}
 
@@ -1975,6 +2124,22 @@ function abortTurn(binding: Binding): void {
 	binding.abortRequested = true;
 	cancelPermission(binding);
 	cancelPiTools(binding, "Pi turn was aborted before returning the tool result");
+}
+
+async function cancelActiveBindingTurn(binding: Binding): Promise<void> {
+	const completion = binding.turnCompletion;
+	if (!completion) return;
+	abortTurn(binding);
+	void binding.connection.cancel(binding.session.sessionId).catch(() => undefined);
+	let timer: ReturnType<typeof setTimeout> | undefined;
+	await Promise.race([
+		completion,
+		new Promise<void>((resolve) => {
+			timer = setTimeout(resolve, 1_500);
+			timer.unref?.();
+		}),
+	]);
+	clearTimeout(timer);
 }
 
 function cancelPiTools(binding: Binding, reason: string): void {
