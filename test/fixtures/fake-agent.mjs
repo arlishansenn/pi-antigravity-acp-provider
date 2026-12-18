@@ -287,9 +287,11 @@ for await (const line of rl) {
 			})().catch(() => undefined);
 			continue;
 		}
-		if (continuing && (scenario?.startsWith("late-") || continuingResources.includes("DRAIN_ECHO"))) {
+		if ((continuing && (scenario?.startsWith("late-") || continuingResources.includes("DRAIN_ECHO"))) || (scenario?.startsWith("late-mcp-timeout-") && failedOnce)) {
+			const allResources = params.prompt.filter((block) => block.type === "resource").map((block) => block.resource.text).join("\n");
+			const replyPayload = continuing ? continuingResources : `${allResources}\n${text}`;
 			send({ jsonrpc: "2.0", method: "session/update", params: { sessionId: params.sessionId,
-				update: { sessionUpdate: "agent_message_chunk", content: { type: "text", text: continuingResources } } } });
+				update: { sessionUpdate: "agent_message_chunk", content: { type: "text", text: replyPayload } } } });
 			if (scenario === "late-hang") hangingPromptId = id;
 			else send({ jsonrpc: "2.0", id, result: { stopReason: "end_turn" } });
 			continue;
@@ -387,6 +389,45 @@ for await (const line of rl) {
 		if (text.includes("fail-once") && !failedOnce) {
 			failedOnce = true;
 			send({ jsonrpc: "2.0", id, error: { code: -32603, message: "Transient internal error" } });
+			continue;
+		}
+		if (!continuing && !failedOnce && scenario?.startsWith("late-mcp-timeout-") && mcpServer) {
+			failedOnce = true;
+			bridgePromptId = id;
+			void (async () => {
+				await invokeRawAbortedMcpTool(mcpServer, "from gemini", 80);
+				if (bridgePromptId !== id) return;
+				if (scenario === "late-mcp-timeout-compacting") {
+					notify({ sessionUpdate: "agent_message_chunk", content: { type: "text", text: "FALLBACK_BEFORE_COMPACTION" } });
+					await new Promise((resolve) => setTimeout(resolve, 450));
+					if (bridgePromptId !== id) return;
+					bridgePromptId = undefined;
+					send({
+						jsonrpc: "2.0",
+						id,
+						result: {
+							stopReason: "end_turn",
+							usage: { inputTokens: 263254, outputTokens: 10847, thoughtTokens: 2487, totalTokens: 263254 },
+						},
+					});
+					return;
+				}
+				if (scenario === "late-mcp-timeout-streaming") {
+					notify({ sessionUpdate: "agent_message_chunk", content: { type: "text", text: "FALLBACK_HEAD " } });
+					await new Promise((resolve) => setTimeout(resolve, 450));
+					if (bridgePromptId !== id) return;
+					notify({ sessionUpdate: "agent_message_chunk", content: { type: "text", text: "FALLBACK_TAIL" } });
+					bridgePromptId = undefined;
+					send({ jsonrpc: "2.0", id, result: { stopReason: "end_turn" } });
+					return;
+				}
+				if (scenario === "late-mcp-timeout-error") {
+					await new Promise((resolve) => setTimeout(resolve, 450));
+					if (bridgePromptId !== id) return;
+					bridgePromptId = undefined;
+					send({ jsonrpc: "2.0", id, error: { code: -32603, message: "Post-timeout internal error" } });
+				}
+			})().catch(() => undefined);
 			continue;
 		}
 		if (!continuing && text.includes("bridge") && mcpServer) {
@@ -784,5 +825,33 @@ async function invokeMcpTool(server, text, onConnected, toolName = "pi_echo") {
 		return rawText;
 	} finally {
 		await client.close();
+	}
+}
+
+async function invokeRawAbortedMcpTool(server, text, timeoutMs, toolName = "pi_echo") {
+	const headers = {
+		...Object.fromEntries(server.headers.map((header) => [header.name, header.value])),
+		"content-type": "application/json",
+		accept: "application/json, text/event-stream",
+	};
+	const controller = new AbortController();
+	const timer = setTimeout(() => controller.abort(), timeoutMs);
+	try {
+		const response = await fetch(server.url, {
+			method: "POST",
+			headers,
+			body: JSON.stringify({
+				jsonrpc: "2.0",
+				id: 77,
+				method: "tools/call",
+				params: { name: toolName, arguments: { text } },
+			}),
+			signal: controller.signal,
+		});
+		await response.text();
+	} catch {
+		// Expected: simulates agy's 3m0s Go net/http context deadline exceeded disconnect.
+	} finally {
+		clearTimeout(timer);
 	}
 }
