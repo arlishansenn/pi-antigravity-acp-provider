@@ -162,4 +162,78 @@ describe("PiMcpBridge", () => {
 			await bridge.close();
 		}
 	});
+
+	it("aborts invocation.signal when the HTTP client disconnects mid-tool-call", async () => {
+		let callSignal: AbortSignal | undefined;
+		let releaseCall!: () => void;
+		const bridge = new PiMcpBridge({
+			tools,
+			onCall: (invocation) => {
+				callSignal = invocation.signal;
+				return new Promise((resolve) => {
+					releaseCall = () => resolve({ content: [{ type: "text", text: "done" }] });
+				});
+			},
+		});
+		const descriptor = await bridge.start();
+		if (!descriptor || !("url" in descriptor)) throw new Error("bridge did not start");
+		const headers = {
+			...Object.fromEntries(descriptor.headers.map((header) => [header.name, header.value])),
+			"content-type": "application/json",
+			accept: "application/json, text/event-stream",
+		};
+		const controller = new AbortController();
+		try {
+			const pending = fetch(descriptor.url, {
+				method: "POST",
+				headers,
+				body: JSON.stringify({
+					jsonrpc: "2.0",
+					id: 42,
+					method: "tools/call",
+					params: { name: "pi_echo", arguments: { text: "ask_user" } },
+				}),
+				signal: controller.signal,
+			}).catch(() => undefined);
+			await vi.waitFor(() => expect(callSignal).toBeDefined());
+			expect(callSignal?.aborted).toBe(false);
+			controller.abort();
+			await pending;
+			await vi.waitFor(() => expect(callSignal?.aborted).toBe(true));
+		} finally {
+			releaseCall?.();
+			await bridge.close();
+		}
+	});
+
+	it("aborts invocation.signal when stateless notifications/cancelled arrives for an in-flight call", async () => {
+		let callSignal: AbortSignal | undefined;
+		let releaseCall!: () => void;
+		const bridge = new PiMcpBridge({
+			tools,
+			onCall: (invocation) => {
+				callSignal = invocation.signal;
+				return new Promise((resolve) => {
+					releaseCall = () => resolve({ content: [{ type: "text", text: "done" }] });
+				});
+			},
+		});
+		const descriptor = await bridge.start();
+		if (!descriptor || !("url" in descriptor)) throw new Error("bridge did not start");
+		const headers = Object.fromEntries(descriptor.headers.map((header) => [header.name, header.value]));
+		const client = new Client({ name: "cancel-test", version: "1" }, { capabilities: {} });
+		const transport = new StreamableHTTPClientTransport(new URL(descriptor.url), {
+			requestInit: { headers },
+		});
+		try {
+			await client.connect(transport as Parameters<typeof client.connect>[0]);
+			const pending = client.callTool({ name: "pi_echo", arguments: { text: "slow" } }, undefined, { timeout: 60 });
+			await expect(pending).rejects.toThrow(/timed out/iu);
+			await vi.waitFor(() => expect(callSignal?.aborted).toBe(true));
+		} finally {
+			releaseCall?.();
+			await client.close();
+			await bridge.close();
+		}
+	});
 });

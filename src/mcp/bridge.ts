@@ -30,6 +30,7 @@ export interface PiToolInvocation {
 	id: string;
 	name: string;
 	arguments: Record<string, unknown>;
+	signal?: AbortSignal;
 }
 
 export interface PiMcpBridgeOptions {
@@ -64,6 +65,7 @@ export class PiMcpBridge {
 	readonly omissions: ToolOmission[] = [];
 	private readonly token = crypto.randomUUID().replaceAll("-", "");
 	private readonly tools: BridgeTool[];
+	private readonly inFlightCalls = new Map<string, AbortController>();
 	private server: ReturnType<typeof createServer> | undefined;
 	private url: string | undefined;
 
@@ -97,6 +99,10 @@ export class PiMcpBridge {
 	}
 
 	async close(): Promise<void> {
+		for (const controller of this.inFlightCalls.values()) {
+			controller.abort();
+		}
+		this.inFlightCalls.clear();
 		const server = this.server;
 		this.server = undefined;
 		this.url = undefined;
@@ -127,6 +133,24 @@ export class PiMcpBridge {
 			return;
 		}
 		const body = await readJson(request);
+		for (const key of collectCancelledRequestKeys(body)) {
+			this.inFlightCalls.get(key)?.abort();
+		}
+		const httpDisconnect = new AbortController();
+		let responseFinished = false;
+		const onResponseFinish = () => {
+			responseFinished = true;
+		};
+		const onResponseClose = () => {
+			if (!responseFinished && !response.writableFinished) {
+				httpDisconnect.abort();
+			}
+		};
+		response.once("finish", onResponseFinish);
+		response.once("close", onResponseClose);
+		if ((response.closed || response.destroyed) && !response.writableFinished) {
+			httpDisconnect.abort();
+		}
 		const protocol = new Server(
 			{ name: "pi-antigravity-acp-tools", version: PACKAGE_VERSION },
 			{ capabilities: { tools: {} } },
@@ -149,6 +173,18 @@ export class PiMcpBridge {
 			} catch {
 				return toolError("The original Pi tool schema could not validate these arguments");
 			}
+			const callAbort = new AbortController();
+			const abortCall = () => callAbort.abort();
+			if (httpDisconnect.signal.aborted || extra.signal.aborted) {
+				callAbort.abort();
+			} else {
+				httpDisconnect.signal.addEventListener("abort", abortCall, { once: true });
+				extra.signal.addEventListener("abort", abortCall, { once: true });
+			}
+			const requestKey = rpcRequestKey(extra.requestId);
+			if (requestKey) {
+				this.inFlightCalls.set(requestKey, callAbort);
+			}
 			const progressToken = extra._meta?.progressToken;
 			let keepalive: ReturnType<typeof setInterval> | undefined;
 			const stopKeepalive = () => {
@@ -161,7 +197,7 @@ export class PiMcpBridge {
 				// strictly increasing progress even when the total is unknown.
 				let progress = 0;
 				const sendProgress = () => {
-					if (extra.signal.aborted) {
+					if (callAbort.signal.aborted) {
 						stopKeepalive();
 						return;
 					}
@@ -178,12 +214,22 @@ export class PiMcpBridge {
 				const intervalMs = Math.max(10, this.options.progressKeepaliveMs ?? DEFAULT_PROGRESS_KEEPALIVE_MS);
 				keepalive = setInterval(sendProgress, intervalMs);
 				keepalive.unref?.();
-				extra.signal.addEventListener("abort", stopKeepalive, { once: true });
+				callAbort.signal.addEventListener("abort", stopKeepalive, { once: true });
 			}
 			try {
-				return await this.options.onCall({ id: crypto.randomUUID(), name: tool.piName, arguments: args });
+				return await this.options.onCall({
+					id: crypto.randomUUID(),
+					name: tool.piName,
+					arguments: args,
+					signal: callAbort.signal,
+				});
 			} finally {
-				extra.signal.removeEventListener("abort", stopKeepalive);
+				if (requestKey && this.inFlightCalls.get(requestKey) === callAbort) {
+					this.inFlightCalls.delete(requestKey);
+				}
+				httpDisconnect.signal.removeEventListener("abort", abortCall);
+				extra.signal.removeEventListener("abort", abortCall);
+				callAbort.signal.removeEventListener("abort", stopKeepalive);
 				stopKeepalive();
 			}
 		});
@@ -196,6 +242,8 @@ export class PiMcpBridge {
 			await protocol.connect(transport as Parameters<typeof protocol.connect>[0]);
 			await transport.handleRequest(request, response, body);
 		} finally {
+			response.off("finish", onResponseFinish);
+			response.off("close", onResponseClose);
 			await transport.close();
 			await protocol.close();
 		}
@@ -246,6 +294,23 @@ function validBearerToken(header: string | undefined, token: string): boolean {
 	const actual = Buffer.from(header ?? "");
 	const expected = Buffer.from(`Bearer ${token}`);
 	return actual.byteLength === expected.byteLength && timingSafeEqual(actual, expected);
+}
+
+function rpcRequestKey(id: unknown): string | undefined {
+	return typeof id === "string" || typeof id === "number" ? `${typeof id}:${String(id)}` : undefined;
+}
+
+function collectCancelledRequestKeys(body: unknown): string[] {
+	const entries = Array.isArray(body) ? body : [body];
+	const keys: string[] = [];
+	for (const entry of entries) {
+		if (!entry || typeof entry !== "object") continue;
+		const record = entry as { method?: unknown; params?: { requestId?: unknown } };
+		if (record.method !== "notifications/cancelled") continue;
+		const key = rpcRequestKey(record.params?.requestId);
+		if (key) keys.push(key);
+	}
+	return keys;
 }
 
 function toolError(text: string): CallToolResult {

@@ -799,7 +799,15 @@ export class AntigravityRuntime {
 			let release!: () => void;
 			const queue = new Promise<void>((resolve) => { release = resolve; });
 			this.queues.set(key, queue);
-			await previous;
+			try {
+				await waitForPreviousTurn(previous, binding, options.signal);
+			} catch (error) {
+				void previous.finally(() => {
+					release();
+					if (this.queues.get(key) === queue) this.queues.delete(key);
+				});
+				throw error;
+			}
 
 			let completeTurn: (() => void) | undefined;
 			let onTurnAbort: (() => void) | undefined;
@@ -922,8 +930,11 @@ export class AntigravityRuntime {
 					if (binding.abortRequested) throw abortError();
 					const usage = usageFromPrompt(promptResponse, model);
 					this.metrics.record(promptResponse, usage);
-					// agy reports exhaustion as an ordinary reply; fail it before the turn is persisted.
-					this.assertNotQuotaExhausted(binding, promptResponse, usage.totalTokens, replyText);
+					if (!currentWriter.finished) {
+						// agy reports exhaustion as an ordinary reply; fail it before the turn is persisted.
+						this.assertNotQuotaExhausted(binding, promptResponse, usage.totalTokens, replyText);
+					}
+					let resolvedUsage;
 					if (binding.contextUsed !== undefined) {
 						// Pi checks input + cacheRead for silent overflow, not totalTokens. For multiple inferences,
 						// only the latest context size is known, not its cache split; metrics above keep billed totals.
@@ -933,21 +944,24 @@ export class AntigravityRuntime {
 						const contextUsed = binding.inferences === 1 && binding.contextUsed === usage.totalTokens + usage.cacheRead
 							? usage.totalTokens
 							: binding.contextUsed;
-						currentWriter.message.usage = {
+						resolvedUsage = {
 							...usage,
 							input: binding.inferences > 1 ? binding.contextUsed : usage.input,
 							cacheRead: binding.inferences > 1 ? 0 : usage.cacheRead,
 							totalTokens: contextUsed,
 						};
 					} else {
-						currentWriter.message.usage = usage.totalTokens === 0 && binding.knownContext !== undefined
+						resolvedUsage = usage.totalTokens === 0 && binding.knownContext !== undefined
 							? { ...usage, totalTokens: binding.knownContext }
 							: usage;
 					}
-					if (currentWriter.message.usage.totalTokens > 0) {
-						binding.knownContext = currentWriter.message.usage.totalTokens;
+					if (!currentWriter.finished) {
+						currentWriter.message.usage = resolvedUsage;
+						currentWriter.message.rawStopReason = promptResponse.stopReason;
 					}
-					currentWriter.message.rawStopReason = promptResponse.stopReason;
+					if (resolvedUsage.totalTokens > 0) {
+						binding.knownContext = resolvedUsage.totalTokens;
+					}
 					return currentWriter;
 				};
 				binding.health.onPromptStart(this.now());
@@ -960,6 +974,7 @@ export class AntigravityRuntime {
 				dropUncommittedSeededBinding = false;
 				while (
 					!binding.abortRequested &&
+					!(binding.writer ?? writer).finished &&
 					binding.deliveredHeldBack.length > 0 &&
 					response.stopReason !== "cancelled" &&
 					response.stopReason !== "max_tokens" &&
@@ -1096,8 +1111,12 @@ export class AntigravityRuntime {
 				}
 			} catch (error) {
 				binding.health.onPromptEnd(this.now(), { recordFallback: false });
-				if ((binding.permission || binding.pendingTools.size > 0) && (binding.writer ?? writer).finished) {
-					this.commitProgress(binding, (binding.writer ?? writer).message);
+				const currentWriter = binding.writer ?? writer;
+				if (
+					(binding.permission || binding.pendingTools.size > 0 || currentWriter.message.stopReason === "toolUse") &&
+					currentWriter.finished
+				) {
+					this.commitProgress(binding, currentWriter.message);
 					turnCommitted = true;
 				}
 				if (isAbort(error) || binding.abortRequested) abortTurn(binding);
@@ -1492,6 +1511,7 @@ export class AntigravityRuntime {
 		const batchWriter = binding?.writer;
 		if (
 			!binding ||
+			invocation.signal?.aborted ||
 			binding.seeding ||
 			binding.denyNativeTools ||
 			!batchWriter ||
@@ -1514,6 +1534,7 @@ export class AntigravityRuntime {
 		return new Promise<CallToolResult>((resolve) => {
 			const workId = `mcp:${invocation.id}`;
 			let release: (() => void) | undefined;
+			let onAbort: (() => void) | undefined;
 			let ended = false;
 			const endWork = () => {
 				if (ended) return;
@@ -1527,6 +1548,7 @@ export class AntigravityRuntime {
 				binding.pendingTools.set(invocation.id, {
 					invocation,
 					resolve: (result) => {
+						if (onAbort) invocation.signal?.removeEventListener("abort", onAbort);
 						endWork();
 						held();
 						resolve(result);
@@ -1542,7 +1564,21 @@ export class AntigravityRuntime {
 				}, TOOL_BATCH_MS);
 				binding.toolBatchTimer = batchTimer;
 				binding.toolBatchTimer.unref();
+				if (invocation.signal) {
+					onAbort = () => {
+						if (!binding.pendingTools.has(invocation.id)) return;
+						if (!batchWriter.finished) {
+							if (binding.toolBatchTimer) clearTimeout(binding.toolBatchTimer);
+							binding.toolBatchTimer = undefined;
+							endSlice(binding, batchWriter, "toolUse");
+						}
+						cancelPiTools(binding, "Antigravity MCP tool request ended before Pi returned the tool result");
+					};
+					invocation.signal.addEventListener("abort", onAbort, { once: true });
+					if (invocation.signal.aborted) onAbort();
+				}
 			} catch {
+				if (onAbort) invocation.signal?.removeEventListener("abort", onAbort);
 				binding.pendingTools.delete(invocation.id);
 				endWork();
 				release?.();
@@ -2124,6 +2160,42 @@ function abortTurn(binding: Binding): void {
 	binding.abortRequested = true;
 	cancelPermission(binding);
 	cancelPiTools(binding, "Pi turn was aborted before returning the tool result");
+}
+
+async function waitForPreviousTurn(
+	previous: Promise<void>,
+	binding: Binding,
+	signal?: AbortSignal,
+): Promise<void> {
+	if (!signal) {
+		await previous;
+		return;
+	}
+	if (signal.aborted) {
+		if (binding.turnCompletion && (binding.writer?.finished ?? true)) {
+			void cancelActiveBindingTurn(binding);
+		}
+		throw abortError();
+	}
+	await new Promise<void>((resolve, reject) => {
+		const onAbort = () => {
+			if (binding.turnCompletion && (binding.writer?.finished ?? true)) {
+				void cancelActiveBindingTurn(binding);
+			}
+			reject(abortError());
+		};
+		signal.addEventListener("abort", onAbort, { once: true });
+		previous.then(
+			() => {
+				signal.removeEventListener("abort", onAbort);
+				resolve();
+			},
+			(error: unknown) => {
+				signal.removeEventListener("abort", onAbort);
+				reject(error);
+			},
+		);
+	});
 }
 
 async function cancelActiveBindingTurn(binding: Binding): Promise<void> {
