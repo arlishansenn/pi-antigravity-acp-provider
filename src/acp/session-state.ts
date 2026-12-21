@@ -75,7 +75,65 @@ export function splitSessionModelId(state: SessionState, modelId: string): { bas
 		const level = levels.find((option) => `${base.value}-${option.value}` === modelId);
 		if (level) return { base: base.value, effort: level.value };
 	}
+	// Switching base models can change the available thought_level options
+	// (for example moving from a 3-tier model to a 4-tier model that adds xhigh).
+	const known = splitEffortSuffix(modelId);
+	if (known && known.base !== model.currentValue && models.some((option) => option.value === known.base)) {
+		return known;
+	}
 	return undefined;
+}
+
+function isCompatibleLegacyInventory(
+	legacy: readonly AcpModelInfo[] | undefined,
+	modelOptions: readonly SessionConfigSelectOption[],
+	thoughtOptions: readonly SessionConfigSelectOption[],
+	currentBaseModel: string,
+	qualified: (id: string) => boolean,
+): legacy is AcpModelInfo[] {
+	if (!legacy || legacy.length === 0) return false;
+	const seen = new Set<string>();
+	const thoughtValues = new Set(thoughtOptions.map((option) => option.value));
+	const qualifiedModels = new Set(modelOptions.filter((option) => qualified(option.value)).map((option) => option.value));
+	const unqualifiedModels = new Set(modelOptions.filter((option) => !qualified(option.value)).map((option) => option.value));
+	const coveredModels = new Set<string>();
+	const currentModelThoughts = new Set<string>();
+
+	for (const entry of legacy) {
+		const id = entry.modelId;
+		if (seen.has(id)) return false;
+		seen.add(id);
+
+		if (qualifiedModels.has(id)) {
+			coveredModels.add(id);
+			if (unqualifiedModels.has(currentBaseModel) && id.startsWith(`${currentBaseModel}-`)) {
+				const effort = id.slice(currentBaseModel.length + 1);
+				if (thoughtValues.has(effort)) currentModelThoughts.add(effort);
+			}
+			continue;
+		}
+		// Match an unqualified base model plus an effort suffix. thoughtOptions is
+		// authoritative for the active model; other models may advertise a strict
+		// subset (or additional known tiers such as xhigh when a 3-tier model is active).
+		let matchedBase: string | undefined;
+		let matchedEffort: string | undefined;
+		for (const base of unqualifiedModels) {
+			if (!id.startsWith(`${base}-`)) continue;
+			const effort = id.slice(base.length + 1);
+			if (thoughtValues.has(effort) || (base !== currentBaseModel && splitEffortSuffix(id)?.base === base)) {
+				matchedBase = base;
+				matchedEffort = effort;
+				break;
+			}
+		}
+		if (!matchedBase || !matchedEffort) return false;
+		coveredModels.add(matchedBase);
+		if (matchedBase === currentBaseModel) currentModelThoughts.add(matchedEffort);
+	}
+
+	if (coveredModels.size !== qualifiedModels.size + unqualifiedModels.size) return false;
+	if (unqualifiedModels.has(currentBaseModel) && currentModelThoughts.size !== thoughtValues.size) return false;
+	return true;
 }
 
 export function sessionModels(state: SessionState): { currentModelId: string; availableModels: AcpModelInfo[] } | undefined {
@@ -92,8 +150,14 @@ export function sessionModels(state: SessionState): { currentModelId: string; av
 				qualified(selector.currentValue) || !thoughtSelector.currentValue
 					? selector.currentValue
 					: `${selector.currentValue}-${thoughtSelector.currentValue}`;
-			// Live selectors are authoritative; retain legacy labels only for the
-			// same complete, duplicate-free inventory.
+			// Live selectors only expose thought_level options for the active model.
+			// Prefer the server's per-model legacy inventory whenever it is
+			// duplicate-free, covers every live model option, and matches the active
+			// model's live thought_level options without inventing unsupported tiers.
+			const legacy = state.models?.availableModels;
+			if (isCompatibleLegacyInventory(legacy, modelOptions, thoughtOptions, selector.currentValue, qualified)) {
+				return { currentModelId, availableModels: legacy };
+			}
 			const synthesized = modelOptions.flatMap((modelOpt) =>
 				qualified(modelOpt.value)
 					? [{ modelId: modelOpt.value, name: modelOpt.name }]
@@ -102,19 +166,7 @@ export function sessionModels(state: SessionState): { currentModelId: string; av
 							name: `${modelOpt.name} (${thoughtOpt.name})`,
 						})),
 			);
-			const synthesizedIds = new Set(synthesized.map((m) => m.modelId));
-
-			const legacy = state.models?.availableModels;
-			const isLegacyCompatible =
-				legacy !== undefined &&
-				legacy.length === synthesizedIds.size &&
-				new Set(legacy.map((model) => model.modelId)).size === synthesizedIds.size &&
-				legacy.every((m) => synthesizedIds.has(m.modelId));
-
-			return {
-				currentModelId,
-				availableModels: isLegacyCompatible ? legacy : synthesized,
-			};
+			return { currentModelId, availableModels: synthesized };
 		}
 	}
 	return {

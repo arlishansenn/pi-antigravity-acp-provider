@@ -152,6 +152,154 @@ describe("ACP session compatibility", () => {
 		expect(splitSessionModelId(state, "gemini-a-off")).toBeUndefined();
 	});
 
+	it("retains a per-model legacy subset when live selectors only describe the active model's tiers (21 vs 24)", () => {
+		const modelOptions = [
+			{ value: "gemini-4-neon", name: "Gemini Neon" },
+			{ value: "gemini-4-carbon", name: "Gemini Carbon" },
+			{ value: "gemini-helium", name: "Gemini Helium" },
+			{ value: "gemini-4-hydrogen", name: "Gemini Hydrogen" },
+			{ value: "claude-opus-5-5", name: "Claude Opus 5.5" },
+			{ value: "claude-sonnet-5-5", name: "Claude Sonnet 5.5" },
+		];
+		const fourTier = ["low", "medium", "high", "xhigh"] as const;
+		const threeTier = ["low", "medium", "high"] as const;
+		const legacy = [
+			...["gemini-4-neon", "gemini-helium", "gemini-4-hydrogen"].flatMap((base) =>
+				fourTier.map((effort) => ({ modelId: `${base}-${effort}`, name: `${base} (${effort})` })),
+			),
+			...["gemini-4-carbon", "claude-opus-5-5", "claude-sonnet-5-5"].flatMap((base) =>
+				threeTier.map((effort) => ({ modelId: `${base}-${effort}`, name: `${base} (${effort})` })),
+			),
+		];
+		expect(legacy).toHaveLength(21);
+
+		const neonActive = decodeSessionState({
+			configOptions: [
+				{ id: "model", name: "Model", category: "model", type: "select", currentValue: "gemini-4-neon", options: modelOptions },
+				{
+					id: "thinking_level",
+					name: "Thinking Level",
+					category: "thought_level",
+					type: "select",
+					currentValue: "high",
+					options: [
+						{ value: "low", name: "Low" },
+						{ value: "medium", name: "Medium" },
+						{ value: "high", name: "High" },
+						{ value: "xhigh", name: "Extra" },
+					],
+				},
+			],
+			models: { currentModelId: "gemini-4-neon-high", availableModels: legacy },
+		});
+		expect(sessionModels(neonActive)).toEqual({
+			currentModelId: "gemini-4-neon-high",
+			availableModels: legacy,
+		});
+
+		const carbonActive = decodeSessionState({
+			configOptions: [
+				{ id: "model", name: "Model", category: "model", type: "select", currentValue: "gemini-4-carbon", options: modelOptions },
+				{
+					id: "thinking_level",
+					name: "Thinking Level",
+					category: "thought_level",
+					type: "select",
+					currentValue: "high",
+					options: [
+						{ value: "low", name: "Low" },
+						{ value: "medium", name: "Medium" },
+						{ value: "high", name: "High" },
+					],
+				},
+			],
+			models: { currentModelId: "gemini-4-neon-high", availableModels: legacy },
+		});
+		expect(sessionModels(carbonActive)).toEqual({
+			currentModelId: "gemini-4-carbon-high",
+			availableModels: legacy,
+		});
+		expect(splitSessionModelId(carbonActive, "gemini-4-neon-xhigh")).toEqual({
+			base: "gemini-4-neon",
+			effort: "xhigh",
+		});
+		expect(splitSessionModelId(carbonActive, "gemini-4-carbon-xhigh")).toBeUndefined();
+	});
+
+	it("rejects legacy models that omit a live model option or a live tier of the active model", () => {
+		const missingModel = decodeSessionState({
+			configOptions: [
+				{
+					id: "model",
+					name: "Model",
+					category: "model",
+					type: "select",
+					currentValue: "gemini-a",
+					options: [
+						{ value: "gemini-a", name: "Gemini A" },
+						{ value: "gemini-b", name: "Gemini B" },
+					],
+				},
+				{
+					id: "thinking_level",
+					name: "Thinking Level",
+					category: "thought_level",
+					type: "select",
+					currentValue: "high",
+					options: [
+						{ value: "low", name: "Low" },
+						{ value: "high", name: "High" },
+					],
+				},
+			],
+			models: {
+				currentModelId: "gemini-a-high",
+				availableModels: [
+					{ modelId: "gemini-a-low", name: "Gemini A (Low)" },
+					{ modelId: "gemini-a-high", name: "Gemini A (High)" },
+				],
+			},
+		});
+		expect(sessionModels(missingModel)?.availableModels.map((model) => model.modelId)).toEqual([
+			"gemini-a-low",
+			"gemini-a-high",
+			"gemini-b-low",
+			"gemini-b-high",
+		]);
+
+		const missingActiveTier = decodeSessionState({
+			configOptions: [
+				{
+					id: "model",
+					name: "Model",
+					category: "model",
+					type: "select",
+					currentValue: "gemini-a",
+					options: [{ value: "gemini-a", name: "Gemini A" }],
+				},
+				{
+					id: "thinking_level",
+					name: "Thinking Level",
+					category: "thought_level",
+					type: "select",
+					currentValue: "high",
+					options: [
+						{ value: "low", name: "Low" },
+						{ value: "high", name: "High" },
+					],
+				},
+			],
+			models: {
+				currentModelId: "gemini-a-high",
+				availableModels: [{ modelId: "gemini-a-high", name: "Gemini A (High)" }],
+			},
+		});
+		expect(sessionModels(missingActiveTier)?.availableModels.map((model) => model.modelId)).toEqual([
+			"gemini-a-low",
+			"gemini-a-high",
+		]);
+	});
+
 	it.each([
 		null,
 		{ models: { currentModelId: "bad", availableModels: [{ modelId: 123, name: "Bad" }] } },

@@ -65,11 +65,18 @@ export const FALLBACK_MODELS: readonly Model<typeof API_ID>[] = [
 		low: "gemini-4-neon-low",
 		medium: "gemini-4-neon-medium",
 		high: "gemini-4-neon-high",
+		xhigh: "gemini-4-neon-xhigh",
 	}),
 	reasoningModel("gemini-4-carbon", "Gemini 4 Carbon", {
 		low: "gemini-4-carbon-low",
 		medium: "gemini-4-carbon-medium",
 		high: "gemini-4-carbon-high",
+	}),
+	reasoningModel("gemini-helium", "Gemini Helium", {
+		low: "gemini-helium-low",
+		medium: "gemini-helium-medium",
+		high: "gemini-helium-high",
+		xhigh: "gemini-helium-xhigh",
 	}),
 	reasoningModel("claude-opus-5-5", "Claude Opus 5.5", {
 		low: "claude-opus-5-5-low",
@@ -99,23 +106,31 @@ export const FALLBACK_MODELS: readonly Model<typeof API_ID>[] = [
 
 /** Collapse Antigravity's effort-qualified ACP IDs into one Pi model. The
  * exact server IDs live in thinkingLevelMap, allowing Shift+Tab to select the
- * corresponding low/medium/high variant without cluttering /model. */
+ * corresponding low/medium/high/xhigh variant without cluttering /model. */
 export function projectModels(models: readonly AcpModelInfo[]): Model<typeof API_ID>[] {
 	const safe = models.filter((candidate) => validModelId(candidate.modelId.trim()));
 	const groups = new Map<
 		string,
-		{ name: string; variants: Variants; members: AcpModelInfo[] }
+		{ name: string; hasDisplayName: boolean; variants: Variants; members: AcpModelInfo[] }
 	>();
 
 	for (const candidate of safe) {
 		const id = candidate.modelId.trim();
-		const parsed = effortFromName(candidate.name) ?? effortFromId(id);
+		const parsed = parseEffortCandidate(id, candidate.name);
 		if (!parsed) continue;
-		const key = parsed.baseName.toLowerCase();
-		const group = groups.get(key) ?? { name: parsed.baseName, variants: {}, members: [] };
+		const group = groups.get(parsed.key) ?? {
+			name: parsed.baseName,
+			hasDisplayName: parsed.hasDisplayName,
+			variants: {},
+			members: [],
+		};
+		if (!group.hasDisplayName && parsed.hasDisplayName) {
+			group.name = parsed.baseName;
+			group.hasDisplayName = true;
+		}
 		group.variants[parsed.effort] = id;
 		group.members.push(candidate);
-		groups.set(key, group);
+		groups.set(parsed.key, group);
 	}
 
 	const emittedGroups = new Set<string>();
@@ -124,12 +139,11 @@ export function projectModels(models: readonly AcpModelInfo[]): Model<typeof API
 	for (const candidate of safe) {
 		const id = candidate.modelId.trim();
 		if (emittedIds.has(id)) continue;
-		const parsed = effortFromName(candidate.name) ?? effortFromId(id);
-		const key = parsed?.baseName.toLowerCase();
-		const group = key ? groups.get(key) : undefined;
+		const parsed = parseEffortCandidate(id, candidate.name);
+		const group = parsed ? groups.get(parsed.key) : undefined;
 		if (group && Object.keys(group.variants).length >= 2) {
-			if (emittedGroups.has(key!)) continue;
-			emittedGroups.add(key!);
+			if (emittedGroups.has(parsed!.key)) continue;
+			emittedGroups.add(parsed!.key);
 			for (const member of group.members) emittedIds.add(member.modelId.trim());
 			projected.push(
 				reasoningModel(canonicalId(group.name, group.variants), group.name, group.variants),
@@ -283,15 +297,35 @@ function baseModel(
 	};
 }
 
+const EFFORT_ALIASES: Readonly<Record<string, Effort>> = {
+	low: "low",
+	medium: "medium",
+	high: "high",
+	xhigh: "xhigh",
+	extra: "xhigh",
+};
+
 function effortFromName(name: string): { baseName: string; effort: Effort } | undefined {
-	const match = name.trim().match(/^(.+?)\s*\((low|medium|high|xhigh)\)$/iu);
+	const match = name.trim().match(/^(.+?)\s*\((low|medium|high|xhigh|extra)\)$/iu);
 	if (!match?.[1] || !match[2]) return undefined;
-	return { baseName: match[1].trim(), effort: match[2].toLowerCase() as Effort };
+	const effort = EFFORT_ALIASES[match[2].toLowerCase()];
+	return effort ? { baseName: match[1].trim(), effort } : undefined;
 }
 
-function effortFromId(id: string): { baseName: string; effort: Effort } | undefined {
-	const split = splitEffortSuffix(id);
-	return split ? { baseName: titleFromId(split.base), effort: split.effort } : undefined;
+function parseEffortCandidate(
+	id: string,
+	name: string,
+): { key: string; baseName: string; hasDisplayName: boolean; effort: Effort } | undefined {
+	const idSplit = splitEffortSuffix(id);
+	const nameParsed = effortFromName(name);
+	const effort = idSplit?.effort ?? nameParsed?.effort;
+	if (!effort) return undefined;
+	return {
+		key: idSplit ? idSplit.base.toLowerCase() : slugify(nameParsed!.baseName),
+		baseName: nameParsed?.baseName ?? titleFromId(idSplit!.base),
+		hasDisplayName: nameParsed !== undefined,
+		effort,
+	};
 }
 
 function canonicalId(name: string, variants: Variants): string {
@@ -299,6 +333,10 @@ function canonicalId(name: string, variants: Variants): string {
 		.filter((value): value is string => typeof value === "string")
 		.map((value) => splitEffortSuffix(value)?.base ?? value);
 	if (bases.length > 0 && bases.every((value) => value === bases[0])) return bases[0]!;
+	return slugify(name);
+}
+
+function slugify(name: string): string {
 	return name
 		.toLowerCase()
 		.replace(/[^a-z0-9.]+/gu, "-")
