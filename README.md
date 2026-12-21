@@ -99,10 +99,11 @@ On macOS the Antigravity server keeps the consumer token in the login keychain (
 /antigravity-acp permissions default
 /antigravity-acp permissions auto-edit
 /antigravity-acp permissions yolo
+/antigravity-acp native-shell [prefer-pi|allow]
 /antigravity-acp tool-activity [off|compact|full]
 ```
 
-Permission, runtime-update, and tool-activity modes are saved in `$PI_CODING_AGENT_DIR/antigravity-acp-provider/config.json` (where `PI_CODING_AGENT_DIR` defaults to `~/.pi/agent`). Runtime updates default to `automatic` (only provider-managed installations are replaced), and `toolActivity` defaults to `compact` (one line per Antigravity `tool_call` start; `off` hides them, `full` includes all updates and details). ACP session bindings are saved beside the config in `sessions.json`. `/antigravity-acp reset` drops the current Pi session's warm ACP binding and saved mapping (and `--all` clears all warm bindings and saved mappings) while keeping Pi conversation history and Google login intact.
+Permission, native-shell, runtime-update, and tool-activity modes are saved in `$PI_CODING_AGENT_DIR/antigravity-acp-provider/config.json` (where `PI_CODING_AGENT_DIR` defaults to `~/.pi/agent`). Runtime updates default to `automatic` (only provider-managed installations are replaced), `nativeShell` defaults to `prefer_pi` (when Pi's `bash` tool is bridged over HTTP MCP, the provider routes shell execution to `pi_bash`, negotiates `auto_edit` on the ACP wire under `yolo`, rejects native `run_command` with `reject_once`, and auto-allows non-execute requests so long-running commands do not hang Antigravity's native shell; switch to `/antigravity-acp native-shell allow` to re-enable native `run_command`), and `toolActivity` defaults to `compact` (one line per Antigravity `tool_call` start; `off` hides them, `full` includes all updates and details). ACP session bindings are saved beside the config in `sessions.json`. `/antigravity-acp reset` drops the current Pi session's warm ACP binding and saved mapping (and `--all` clears all warm bindings and saved mappings) while keeping Pi conversation history and Google login intact.
 
 On first use of a custom profile without a config, existing permission/update settings are copied from the default agent directory (or the legacy Gemini-provider config). Existing custom configs are never overwritten, and saved sessions are not copied. **Custom Pi profiles do not isolate Antigravity accounts or managed runtimes:** Antigravity's OAuth credentials and runtime installation remain in their shared locations.
 

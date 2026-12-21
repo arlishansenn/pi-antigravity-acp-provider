@@ -27,6 +27,7 @@ let resumeAfterPermission;
 // Set while a bridge call and a permission request from the same inference are both outstanding.
 let resolveMixedPermission;
 const permissionAnswers = new Map();
+const detailedPermissionAnswers = new Map();
 let failedOnce = false;
 
 for await (const line of rl) {
@@ -60,6 +61,9 @@ for await (const line of rl) {
 	if (method === undefined && permissionAnswers.has(id)) {
 		permissionAnswers.get(id)(message.result?.outcome?.outcome ?? "cancelled");
 		permissionAnswers.delete(id);
+	} else if (method === undefined && detailedPermissionAnswers.has(id)) {
+		detailedPermissionAnswers.get(id)(message.result?.outcome?.optionId ?? message.result?.outcome?.outcome ?? "cancelled");
+		detailedPermissionAnswers.delete(id);
 	} else if (id === "mixed-permission" && method === undefined) {
 		resolveMixedPermission?.(message.result?.outcome?.optionId ?? message.result?.outcome?.outcome ?? "cancelled");
 		resolveMixedPermission = undefined;
@@ -343,6 +347,60 @@ for await (const line of rl) {
 			});
 			notify({ sessionUpdate: "agent_message_chunk", content: { type: "text", text: "Done" } });
 			send({ jsonrpc: "2.0", id, result: { stopReason: "end_turn" } });
+			continue;
+		}
+		if (!continuing && text.includes("native shell then pi_bash") && mcpServer) {
+			void (async () => {
+				const nativeDecision = await askDetailedPermission(params.sessionId, "native-exec-1", {
+					toolCallId: "native-exec-1",
+					title: "Run echo hi",
+					kind: "execute",
+					rawInput: { CommandLine: "echo hi" },
+				});
+				const mcpDecision = await askDetailedPermission(params.sessionId, "mcp-bash-1", {
+					toolCallId: "mcp-bash-1",
+					title: "pi-bridge_pi_bash",
+					kind: "other",
+					_meta: { is_mcp_tool_call: true, mcp: { server: "pi-bridge", tool: "pi_bash" } },
+				});
+				const out = mcpDecision === "allow-once"
+					? await invokeMcpToolArgs(mcpServer, "pi_bash", { command: "echo hi" })
+					: "MCP_SKIPPED";
+				notify({
+					sessionUpdate: "agent_message_chunk",
+					content: { type: "text", text: `native=${nativeDecision}|mcp=${mcpDecision}|out=${out}` },
+				});
+				send({ jsonrpc: "2.0", id, result: { stopReason: "end_turn" } });
+			})().catch((error) => {
+				send({ jsonrpc: "2.0", id, error: { code: -32603, message: String(error) } });
+			});
+			continue;
+		}
+		if (!continuing && text.includes("native-in-flight") && mcpServer) {
+			void (async () => {
+				notify({
+					sessionUpdate: "tool_call",
+					toolCallId: "native-1",
+					title: "run_command: npm run dev",
+					kind: "execute",
+					status: "in_progress",
+				});
+				notify({
+					sessionUpdate: "tool_call",
+					toolCallId: "mcp-1",
+					title: "pi-bridge_pi_bash",
+					kind: "other",
+					status: "in_progress",
+					_meta: { is_mcp_tool_call: true, mcp: { server: "pi-bridge", tool: "pi_bash" } },
+				});
+				const out = await invokeMcpToolArgs(mcpServer, "pi_bash", { command: "echo probe" });
+				notify({ sessionUpdate: "tool_call_update", toolCallId: "native-1", status: "completed" });
+				notify({ sessionUpdate: "tool_call_update", toolCallId: "mcp-1", status: "completed" });
+				notify({ sessionUpdate: "agent_message_chunk", content: { type: "text", text: `done:${out}` } });
+				send({ jsonrpc: "2.0", id, result: { stopReason: "end_turn" } });
+			})().catch((error) => {
+				send({ jsonrpc: "2.0", id, error: { code: -32603, message: String(error) } });
+			});
 			continue;
 		}
 		if (!continuing && text.includes("permission chain") && mcpServer) {
@@ -762,6 +820,39 @@ function askPermission(sessionId, n) {
 			toolCall: { toolCallId: `native-chain-${n}`, title: "Run native command", kind: "execute" },
 			options: [{ optionId: "allow-once", name: "Allow once", kind: "allow_once" }, { optionId: "reject-once", name: "Reject", kind: "reject_once" }] } });
 	});
+}
+
+function askDetailedPermission(sessionId, id, toolCall) {
+	return new Promise((resolve) => {
+		detailedPermissionAnswers.set(id, resolve);
+		send({
+			jsonrpc: "2.0",
+			id,
+			method: "session/request_permission",
+			params: {
+				sessionId,
+				toolCall,
+				options: [
+					{ optionId: "allow-always", name: "Allow always", kind: "allow_always" },
+					{ optionId: "allow-once", name: "Allow once", kind: "allow_once" },
+					{ optionId: "reject-once", name: "Reject", kind: "reject_once" },
+				],
+			},
+		});
+	});
+}
+
+async function invokeMcpToolArgs(server, toolName, args) {
+	const headers = Object.fromEntries(server.headers.map((header) => [header.name, header.value]));
+	const client = new Client({ name: "fake-gemini", version: "1" }, { capabilities: {} });
+	const transport = new StreamableHTTPClientTransport(new URL(server.url), { requestInit: { headers } });
+	try {
+		await client.connect(transport);
+		const result = await client.callTool({ name: toolName, arguments: args });
+		return result.content.filter((block) => block.type === "text").map((block) => block.text).join("\n");
+	} finally {
+		await client.close();
+	}
 }
 
 function finishBeforePiResult(id) {

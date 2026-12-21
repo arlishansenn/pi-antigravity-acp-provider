@@ -78,6 +78,10 @@ export class PiMcpBridge {
 		return this.tools.length === 0;
 	}
 
+	hasTool(piName: string): boolean {
+		return this.tools.some((tool) => tool.piName === piName);
+	}
+
 	async start(): Promise<AcpMcpServer | undefined> {
 		if (this.empty) return undefined;
 		if (this.server && this.url) return this.descriptor();
