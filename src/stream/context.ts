@@ -75,19 +75,29 @@ function neutralizeLeadingSlash(blocks: ContentBlock[]): void {
 	}
 }
 
+export const PI_BASH_ROUTING_INSTRUCTIONS = [
+	"# Shell execution routing",
+	"When running shell commands, use Pi's bridged `pi_bash` tool instead of Antigravity's native `run_command` tool.",
+	"Native `run_command` is blocked while Pi's shell bridge is active; calling it will fail and waste a turn.",
+	"For long-running servers, dev servers, or watchers, pass `run_in_background=true` to `pi_bash` so the turn does not block.",
+].join("\n");
+
 /** Instructions are never silently truncated or counted as consumed by a tool continuation. */
-export function currentSystemInstructions(context: Context): string {
+export function currentSystemInstructions(context: Context, additionalInstructions?: string): string {
 	const prompt = getCurrentSystemPrompt(context.messages) || context.systemPrompt || "";
 	if (utf8Bytes(prompt) > MAX_INSTRUCTION_BYTES) {
 		throw new AntigravityAcpError("invalid_input", `Pi system instructions exceed ${MAX_INSTRUCTION_BYTES} bytes; reduce them rather than truncating instructions`);
 	}
-	return prompt;
+	if (!additionalInstructions) return prompt;
+	const combined = prompt ? `${prompt}\n\n${additionalInstructions}` : additionalInstructions;
+	return utf8Bytes(combined) <= MAX_INSTRUCTION_BYTES ? combined : prompt;
 }
 
 export interface PromptBudgetOptions {
 	maxPromptBytes?: number;
 	maxReconstructionTurns?: number;
 	allowSummarizationElision?: boolean;
+	additionalInstructions?: string;
 }
 
 export interface PromptParts {
@@ -189,6 +199,7 @@ export function buildPromptParts(
 			maxPromptBytes,
 			maxTurns,
 			allowSummarizationElision,
+			budget?.additionalInstructions,
 		)
 		: buildWarmPromptParts(
 			context,
@@ -401,8 +412,9 @@ function buildFreshPromptParts(
 	maxPromptBytes: number,
 	maxTurns: number,
 	allowSummarizationElision: boolean,
+	additionalInstructions?: string,
 ): PromptParts {
-	const instructions = currentSystemInstructions(context);
+	const instructions = currentSystemInstructions(context, additionalInstructions);
 	const instSection = instructions ? `# Pi session instructions\n\n${instructions}` : "";
 	const entries = historyEntries(context.messages, 0, historyEnd, latestIndex, pinStart);
 	const requestLabel = hasTrailingResults ? CONTINUATION_LABEL : REQUEST_HEADING;

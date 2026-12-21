@@ -5,11 +5,13 @@ import path from "node:path";
 export type PermissionMode = "default" | "auto_edit" | "yolo";
 export type RuntimeUpdateMode = "automatic" | "notify" | "manual";
 export type ToolActivityMode = "off" | "compact" | "full";
+export type NativeShellMode = "prefer_pi" | "allow";
 
 export interface AntigravityAcpConfig {
 	permissions: PermissionMode;
 	runtimeUpdates: RuntimeUpdateMode;
 	toolActivity: ToolActivityMode;
+	nativeShell: NativeShellMode;
 }
 
 export function resolvePiAgentDir(): string {
@@ -50,16 +52,18 @@ export function loadConfig(file = resolveConfigPath()): AntigravityAcpConfig {
 			permissions?: unknown;
 			runtimeUpdates?: unknown;
 			toolActivity?: unknown;
+			nativeShell?: unknown;
 		};
 		return {
 			permissions: isPermissionMode(parsed.permissions) ? parsed.permissions : "yolo",
 			runtimeUpdates: isRuntimeUpdateMode(parsed.runtimeUpdates) ? parsed.runtimeUpdates : "automatic",
 			toolActivity: isToolActivityMode(parsed.toolActivity) ? parsed.toolActivity : "compact",
+			nativeShell: isNativeShellMode(parsed.nativeShell) ? parsed.nativeShell : "prefer_pi",
 		};
 	} catch {
 		// Missing or malformed configuration uses the documented defaults.
 	}
-	return { permissions: "yolo", runtimeUpdates: "automatic", toolActivity: "compact" };
+	return { permissions: "yolo", runtimeUpdates: "automatic", toolActivity: "compact", nativeShell: "prefer_pi" };
 }
 
 export function savePermissionMode(mode: PermissionMode, file = resolveConfigPath()): void {
@@ -72,6 +76,10 @@ export function saveRuntimeUpdateMode(mode: RuntimeUpdateMode, file = resolveCon
 
 export function saveToolActivityMode(mode: ToolActivityMode, file = resolveConfigPath()): void {
 	writeConfig({ ...loadConfig(file), toolActivity: mode }, file);
+}
+
+export function saveNativeShellMode(mode: NativeShellMode, file = resolveConfigPath()): void {
+	writeConfig({ ...loadConfig(file), nativeShell: mode }, file);
 }
 
 function writeConfig(config: AntigravityAcpConfig, file: string): void {
@@ -120,7 +128,16 @@ export function isToolActivityMode(value: unknown): value is ToolActivityMode {
 	return value === "off" || value === "compact" || value === "full";
 }
 
+export function isNativeShellMode(value: unknown): value is NativeShellMode {
+	return value === "prefer_pi" || value === "allow";
+}
+
 export function permissionModeLabel(mode: PermissionMode): string {
 	if (mode === "auto_edit") return "auto-edit";
+	return mode;
+}
+
+export function nativeShellModeLabel(mode: NativeShellMode): string {
+	if (mode === "prefer_pi") return "prefer-pi";
 	return mode;
 }

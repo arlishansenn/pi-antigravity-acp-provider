@@ -200,7 +200,44 @@ describe("extension entry point", () => {
 		expect(ctx.ui.notify.mock.calls.at(-1)).toEqual(["Antigravity runtime updates: notify", "info"]);
 		await command.handler("permissions auto-edit", ctx as never);
 		expect(ctx.ui.notify.mock.calls.at(-1)).toEqual(["Antigravity permission mode: auto-edit.", "info"]);
-		expect(loadConfig()).toEqual({ permissions: "auto_edit", runtimeUpdates: "notify", toolActivity: "off" });
+		expect(loadConfig()).toEqual({
+			permissions: "auto_edit",
+			runtimeUpdates: "notify",
+			toolActivity: "off",
+			nativeShell: "prefer_pi",
+		});
+	});
+
+	it("configures native-shell via command arguments, interactive selector, and doctor output", async () => {
+		const { pi, ctx } = await load("parent");
+		const { loadConfig } = await import("../src/config.js");
+		const command = pi.commands.get("antigravity-acp")!;
+
+		expect(loadConfig().nativeShell).toBe("prefer_pi");
+
+		await command.handler("native-shell allow", ctx as never);
+		expect(loadConfig().nativeShell).toBe("allow");
+		expect(ctx.ui.notify.mock.calls.at(-1)).toEqual([
+			"Antigravity native shell policy: allow. Native run_command may run alongside Pi bash.",
+			"warning",
+		]);
+
+		const selectCtx = createFakeContext({
+			sessionId: "parent",
+			cwd: root,
+			selectAnswer: (labels) => labels.find((label) => label.startsWith("prefer-pi ")),
+		});
+		await command.handler("native-shell", selectCtx as never);
+		expect(loadConfig().nativeShell).toBe("prefer_pi");
+
+		await command.handler("native-shell invalid", ctx as never);
+		expect(ctx.ui.notify.mock.calls.at(-1)).toEqual([
+			"Usage: /antigravity-acp native-shell [prefer-pi|allow]",
+			"warning",
+		]);
+
+		await command.handler("doctor", ctx as never);
+		expect(ctx.ui.notify.mock.calls.at(-1)![0]).toContain("Native shell policy: prefer-pi");
 	});
 });
 

@@ -67,9 +67,10 @@ import {
 	type ToolOmission,
 	type PiToolInvocation,
 } from "./mcp/bridge.js";
-import type { PermissionMode, ToolActivityMode } from "./config.js";
+import type { NativeShellMode, PermissionMode, ToolActivityMode } from "./config.js";
 import { resolveAcpModelId } from "./models.js";
 import {
+	PI_BASH_ROUTING_INSTRUCTIONS,
 	type PromptParts,
 	assertLatestTurnFitsAgent,
 	buildHeldBackPromptParts,
@@ -114,6 +115,12 @@ interface ResumeState {
 	knownContext?: number | undefined;
 }
 
+interface InFlightNativeTool {
+	title: string;
+	kind?: string;
+	startedAt: number;
+}
+
 interface Binding {
 	key: string;
 	cwd: string;
@@ -123,6 +130,11 @@ interface Binding {
 	mode: PermissionMode;
 	expectedMode: PermissionMode;
 	denyNativeTools: boolean;
+	hasPiBash: boolean;
+	preferPiBash: boolean;
+	nativeExecuteRedirects: number;
+	inFlightNativeTools: Map<string, InFlightNativeTool>;
+	ignoredMcpToolCallIds: Set<string>;
 	seeding: boolean;
 	seedReplyText: string;
 	instructionsFingerprint: string | undefined;
@@ -181,6 +193,7 @@ export interface AntigravityRuntimeOptions {
 	maxBindings?: number;
 	idleMs?: number;
 	toolActivityMode?: ToolActivityMode;
+	nativeShellMode?: NativeShellMode;
 	maxReconstructionTurns?: number;
 	maxPromptBytes?: number;
 	slowInferenceThresholdMs?: number;
@@ -192,6 +205,7 @@ export interface AntigravityRuntimeOptions {
 export interface RuntimeSnapshot {
 	bindings: number;
 	permissionMode: PermissionMode;
+	nativeShellMode: NativeShellMode;
 	toolActivityMode: ToolActivityMode;
 	metrics: ReturnType<RuntimeMetrics["snapshot"]>;
 	rotations: RotationLedgerSnapshot;
@@ -206,6 +220,8 @@ export interface RuntimeSnapshot {
 		alive: boolean;
 		waitingForPermission: boolean;
 		waitingForTools: number;
+		inFlightNativeTools: Array<{ id: string; title: string; kind?: string; elapsedMs: number }>;
+		nativeExecuteRedirects: number;
 		agentVersion: string | undefined;
 		mcpHttp: boolean;
 		restored: boolean;
@@ -245,6 +261,7 @@ export class AntigravityRuntime {
 	private readonly rotationLedger = new SessionRotationLedger();
 	private readonly metrics = new RuntimeMetrics();
 	private permissionMode: PermissionMode;
+	private nativeShellMode: NativeShellMode;
 	private toolActivityMode: ToolActivityMode;
 	private quotaCache: AntigravityQuotaSnapshot | undefined;
 	private quotaInFlight: { epoch: number; snapshot: Promise<AntigravityQuotaSnapshot> } | undefined;
@@ -258,6 +275,7 @@ export class AntigravityRuntime {
 		this.connectionFactory = connectionFactory ?? ((connectionOptions) => new AntigravityAcpConnection(connectionOptions));
 		this.ensureAgent = connectionFactory === undefined;
 		this.permissionMode = permissionMode;
+		this.nativeShellMode = options?.nativeShellMode ?? "prefer_pi";
 		this.toolActivityMode = options?.toolActivityMode ?? "compact";
 		this.sessionStore = sessionStore ?? (this.ensureAgent ? new AcpSessionStore() : undefined);
 		this.maxBindings = positiveInt(options?.maxBindings ?? process.env.PI_ANTIGRAVITY_MAX_BINDINGS, DEFAULT_MAX_BINDINGS, 1);
@@ -510,19 +528,66 @@ export class AntigravityRuntime {
 	setPermissionMode(mode: PermissionMode): Promise<void> {
 		const change = this.modeChanges.then(async () => {
 			this.assertActive();
+			const previousMode = this.permissionMode;
 			this.permissionMode = mode;
 			await Promise.all([...this.resolvedBindings].map(async (binding) => {
-				if (binding.mode === mode && this.confirmedMode(binding) === mode) return;
+				const targetMode = this.desiredBindingMode(binding);
 				// Never change policy under an executing turn or leave an unsupported session alive.
-				if (!binding.turnCompletion && supportsMode(binding.connection.getSessionState(binding.session.sessionId), mode)) {
+				if (binding.turnCompletion) {
+					if (previousMode !== mode || binding.mode !== targetMode || this.confirmedMode(binding) !== targetMode) {
+						await this.invalidateBinding(binding);
+					}
+					return;
+				}
+				if (binding.mode === targetMode && this.confirmedMode(binding) === targetMode) return;
+				if (supportsMode(binding.connection.getSessionState(binding.session.sessionId) ?? binding.session, targetMode)) {
 					try {
-						await binding.connection.setMode(binding.session.sessionId, mode);
-						if (this.confirmedMode(binding) === mode) {
-							binding.mode = mode;
-							binding.expectedMode = mode;
+						await binding.connection.setMode(binding.session.sessionId, targetMode);
+						if (this.confirmedMode(binding) === targetMode) {
+							binding.mode = targetMode;
+							binding.expectedMode = targetMode;
 							return;
 						}
 					} catch { /* Close below; the next turn must negotiate again. */ }
+				}
+				await this.invalidateBinding(binding);
+			}));
+		});
+		this.modeChanges = change.catch(() => undefined);
+		return change;
+	}
+
+	setNativeShellMode(mode: NativeShellMode): Promise<void> {
+		const change = this.modeChanges.then(async () => {
+			this.assertActive();
+			this.nativeShellMode = mode;
+			await Promise.all([...this.resolvedBindings].map(async (binding) => {
+				const nextPreferPiBash = this.shouldPreferPiBash(binding);
+				const targetMode = this.desiredBindingMode(binding);
+				if (
+					binding.preferPiBash === nextPreferPiBash &&
+					binding.mode === targetMode &&
+					this.confirmedMode(binding) === targetMode
+				) {
+					return;
+				}
+				// Never change policy under an executing turn or leave an unsupported session alive.
+				if (!binding.turnCompletion) {
+					if (binding.mode === targetMode && this.confirmedMode(binding) === targetMode) {
+						binding.preferPiBash = nextPreferPiBash;
+						return;
+					}
+					if (supportsMode(binding.connection.getSessionState(binding.session.sessionId) ?? binding.session, targetMode)) {
+						try {
+							await binding.connection.setMode(binding.session.sessionId, targetMode);
+							if (this.confirmedMode(binding) === targetMode) {
+								binding.mode = targetMode;
+								binding.expectedMode = targetMode;
+								binding.preferPiBash = nextPreferPiBash;
+								return;
+							}
+						} catch { /* Close below; the next turn must negotiate again. */ }
+					}
 				}
 				await this.invalidateBinding(binding);
 			}));
@@ -543,6 +608,7 @@ export class AntigravityRuntime {
 	}
 
 	async snapshot(includeStderr = false): Promise<RuntimeSnapshot> {
+		const now = this.now();
 		const entries = [...this.bindings.entries()];
 		const processes = await Promise.all(
 			entries.map(async ([key, pending]) => {
@@ -559,6 +625,13 @@ export class AntigravityRuntime {
 					alive: binding.connection.process.alive,
 					waitingForPermission: binding.permission !== undefined,
 					waitingForTools: binding.pendingTools.size,
+					inFlightNativeTools: [...binding.inFlightNativeTools.entries()].map(([id, tool]) => ({
+						id,
+						title: tool.title,
+						...(tool.kind ? { kind: tool.kind } : {}),
+						elapsedMs: Math.max(0, Math.round(now - tool.startedAt)),
+					})),
+					nativeExecuteRedirects: binding.nativeExecuteRedirects,
 					agentVersion: binding.initialize.agentInfo?.version,
 					mcpHttp: binding.initialize.agentCapabilities?.mcpCapabilities?.http === true,
 					restored: binding.restored,
@@ -571,6 +644,7 @@ export class AntigravityRuntime {
 		return {
 			bindings: processes.length,
 			permissionMode: this.permissionMode,
+			nativeShellMode: this.nativeShellMode,
 			toolActivityMode: this.toolActivityMode,
 			metrics: this.metrics.snapshot(),
 			rotations: this.rotationLedger.snapshot(),
@@ -694,8 +768,13 @@ export class AntigravityRuntime {
 			// are handled inside the per-key queue so the warm session can be resumed.
 			const toolsChanged = binding.toolFingerprint !== piToolFingerprint(tools);
 			const targetMode = this.desiredBindingMode(binding, denyNativeTools);
-			if (binding.denyNativeTools !== denyNativeTools || binding.mode !== targetMode || this.confirmedMode(binding) !== targetMode ||
-				(toolsChanged && binding.turnCompletion !== undefined)) {
+			if (
+				binding.denyNativeTools !== denyNativeTools ||
+				binding.preferPiBash !== this.shouldPreferPiBash(binding, denyNativeTools) ||
+				binding.mode !== targetMode ||
+				this.confirmedMode(binding) !== targetMode ||
+				(toolsChanged && binding.turnCompletion !== undefined)
+			) {
 				await this.invalidateBinding(binding);
 				this.assertSessionEpoch(key, epoch, sessionEpoch);
 				binding = await this.getBinding(key, model, acpModelId, options.apiKey, writer, tools, options.signal, undefined, denyNativeTools);
@@ -823,6 +902,7 @@ export class AntigravityRuntime {
 				const needsReset =
 					binding.needsReconstruction ||
 					binding.denyNativeTools !== denyNativeTools ||
+					binding.preferPiBash !== this.shouldPreferPiBash(binding, denyNativeTools) ||
 					binding.mode !== queuedTargetMode ||
 					this.confirmedMode(binding) !== queuedTargetMode ||
 					conversation.length < binding.messageCount ||
@@ -875,7 +955,8 @@ export class AntigravityRuntime {
 				}
 				const unseenStart = fresh ? undefined : contextIndexAfterNonSystem(context.messages, unseenConversation);
 				const heldBack = fresh ? [] : heldBackMessages(context, binding.heldBack);
-				const nextInstructions = currentSystemInstructions(context);
+				const additionalInstructions = binding.preferPiBash ? PI_BASH_ROUTING_INSTRUCTIONS : undefined;
+				const nextInstructions = currentSystemInstructions(context, additionalInstructions);
 				const nextInstructionsFingerprint = hashText(nextInstructions);
 				const instructionUpdate =
 					!fresh &&
@@ -888,13 +969,18 @@ export class AntigravityRuntime {
 						maxReconstructionTurns: this.maxReconstructionTurns,
 						...(this.maxPromptBytes !== undefined ? { maxPromptBytes: this.maxPromptBytes } : {}),
 						allowSummarizationElision: options.cacheRetention === "none",
+						...(additionalInstructions ? { additionalInstructions } : {}),
 					}),
 					binding.initialize,
 				);
 				await this.modeChanges;
 				this.assertSessionEpoch(key, epoch, sessionEpoch);
 				const prePromptMode = this.desiredBindingMode(binding, denyNativeTools);
-				if (binding.mode !== prePromptMode || this.confirmedMode(binding) !== prePromptMode) {
+				if (
+					binding.preferPiBash !== this.shouldPreferPiBash(binding, denyNativeTools) ||
+					binding.mode !== prePromptMode ||
+					this.confirmedMode(binding) !== prePromptMode
+				) {
 					await this.invalidateBinding(binding);
 					throw new AntigravityAcpError("protocol", "Permission mode changed before prompting; retry the turn");
 				}
@@ -986,7 +1072,7 @@ export class AntigravityRuntime {
 						binding.deliveredHeldBack = [];
 						break;
 					}
-					const latestInstructions = currentSystemInstructions(drainContext);
+					const latestInstructions = currentSystemInstructions(drainContext, additionalInstructions);
 					const latestInstructionsFingerprint = hashText(latestInstructions);
 					const committedInstructionsFingerprint =
 						binding.deliveredInstructionsFingerprint ?? binding.instructionsFingerprint;
@@ -1152,6 +1238,7 @@ export class AntigravityRuntime {
 				// ACP can time out before Pi's tool finishes; replay late results in a new prompt, not a dead continuation.
 				cancelPermission(binding);
 				cancelPiTools(binding, "Antigravity prompt ended before Pi returned the tool result");
+				clearNativeToolTracking(binding);
 				completeTurn?.();
 				binding.turnCompletion = undefined;
 				binding.abortRequested = false;
@@ -1388,9 +1475,14 @@ export class AntigravityRuntime {
 			session ??= await connection.newSession(cwd, signal, mcpServers);
 			this.assertSessionEpoch(key, epoch, sessionEpoch);
 			const configuredMode = this.permissionMode;
+			const configuredNativeShell = this.nativeShellMode;
+			const hasPiBash = bridge?.hasTool("bash") === true;
+			const preferPiBash = !denyNativeTools && configuredNativeShell === "prefer_pi" && hasPiBash;
 			const mode = denyNativeTools && configuredMode !== "default" && supportsMode(session, "default")
 				? "default"
-				: configuredMode;
+				: preferPiBash && configuredMode === "yolo" && supportsMode(session, "auto_edit")
+					? "auto_edit"
+					: configuredMode;
 			if (!supportsMode(session, mode)) {
 				if (piSessionId) this.sessionStore?.remove(piSessionId);
 				throw new AntigravityAcpError("protocol", `Antigravity ${restored ? "restored" : "new"} session did not advertise permission mode '${mode}'; refusing to prompt`);
@@ -1402,7 +1494,9 @@ export class AntigravityRuntime {
 			const currentModel = sessionModels(session)?.currentModelId;
 			if (currentModel !== acpModelId) await connection.setModel(session.sessionId, acpModelId, signal);
 			this.assertSessionEpoch(key, epoch, sessionEpoch);
-			if (configuredMode !== this.permissionMode) throw new AntigravityAcpError("protocol", "Permission mode changed during session setup; retry the turn");
+			if (configuredMode !== this.permissionMode || configuredNativeShell !== this.nativeShellMode) {
+				throw new AntigravityAcpError("protocol", "Permission mode changed during session setup; retry the turn");
+			}
 			const createdBinding: Binding = {
 				key,
 				cwd,
@@ -1412,6 +1506,11 @@ export class AntigravityRuntime {
 				mode,
 				expectedMode: mode,
 				denyNativeTools,
+				hasPiBash,
+				preferPiBash,
+				nativeExecuteRedirects: 0,
+				inFlightNativeTools: new Map(),
+				ignoredMcpToolCallIds: new Set(),
 				seeding: false,
 				seedReplyText: "",
 				instructionsFingerprint: restored && saved ? saved.instructionsFingerprint : undefined,
@@ -1454,6 +1553,7 @@ export class AntigravityRuntime {
 			void connection.process.exited.then(() => {
 				cancelPermission(createdBinding);
 				cancelPiTools(createdBinding, "Antigravity process exited before Pi returned the tool result");
+				clearNativeToolTracking(createdBinding);
 				this.resolvedBindings.delete(createdBinding);
 				this.syncIdleCleanupTimer();
 				void bridge?.close().catch(() => undefined);
@@ -1595,12 +1695,24 @@ export class AntigravityRuntime {
 			!binding ||
 			binding.seeding ||
 			binding.denyNativeTools ||
-			!binding.writer ||
-			binding.writer.finished ||
-			binding.permission ||
 			binding.abortRequested ||
 			request.sessionId !== binding.session.sessionId
 		) {
+			return Promise.resolve({ outcome: { outcome: "cancelled" } });
+		}
+		if (binding.preferPiBash && isNativeExecutePermission(request)) {
+			binding.nativeExecuteRedirects += 1;
+			if (this.toolActivityMode !== "off" && binding.writer && !binding.writer.finished) {
+				binding.writer.thinking("\n[Antigravity native shell blocked -> use Pi bash (pi_bash)]\n");
+			}
+			return Promise.resolve(selectPermissionOption(request.options, ["reject_once", "reject_always"]));
+		}
+		// Wire mode was downgraded from yolo to auto_edit solely to intercept native execute;
+		// preserve yolo semantics for all non-execute requests (including pi-bridge MCP calls).
+		if (binding.preferPiBash && this.permissionMode === "yolo" && binding.mode !== "yolo") {
+			return Promise.resolve(selectPermissionOption(request.options, ["allow_once", "allow_always"]));
+		}
+		if (!binding.writer || binding.writer.finished || binding.permission) {
 			return Promise.resolve({ outcome: { outcome: "cancelled" } });
 		}
 		const id = crypto.randomUUID();
@@ -1652,7 +1764,9 @@ export class AntigravityRuntime {
 			}
 			return;
 		}
-		binding.health.onSessionUpdate(notification.update, this.now());
+		const now = this.now();
+		binding.health.onSessionUpdate(notification.update, now);
+		trackInFlightNativeTool(binding, notification.update, now);
 		if (!binding.writer) return;
 		for (const activity of mapSessionUpdate(notification)) {
 			if (activity.type === "text") binding.writer.text(activity.delta);
@@ -1690,6 +1804,7 @@ export class AntigravityRuntime {
 		}
 		cancelPermission(binding);
 		cancelPiTools(binding, "Antigravity session closed before Pi returned the tool result");
+		clearNativeToolTracking(binding);
 		await Promise.allSettled([binding.connection.close(), binding.bridge?.close() ?? Promise.resolve()]);
 	}
 
@@ -1765,10 +1880,26 @@ export class AntigravityRuntime {
 		return sessionModes(binding.connection.getSessionState(binding.session.sessionId))?.currentModeId;
 	}
 
+	private shouldPreferPiBash(
+		binding: Pick<Binding, "hasPiBash" | "denyNativeTools">,
+		denyNativeTools = binding.denyNativeTools,
+	): boolean {
+		return !denyNativeTools && this.nativeShellMode === "prefer_pi" && binding.hasPiBash;
+	}
+
 	private desiredBindingMode(binding: Binding, denyNativeTools = binding.denyNativeTools): PermissionMode {
-		if (!denyNativeTools || this.permissionMode === "default") return this.permissionMode;
 		const state = binding.connection.getSessionState(binding.session.sessionId) ?? binding.session;
-		return supportsMode(state, "default") ? "default" : this.permissionMode;
+		if (denyNativeTools && this.permissionMode !== "default" && supportsMode(state, "default")) {
+			return "default";
+		}
+		if (
+			this.shouldPreferPiBash(binding, denyNativeTools) &&
+			this.permissionMode === "yolo" &&
+			supportsMode(state, "auto_edit")
+		) {
+			return "auto_edit";
+		}
+		return this.permissionMode;
 	}
 
 	private async invalidateBinding(binding: Binding): Promise<void> {
@@ -2160,6 +2291,7 @@ function abortTurn(binding: Binding): void {
 	binding.abortRequested = true;
 	cancelPermission(binding);
 	cancelPiTools(binding, "Pi turn was aborted before returning the tool result");
+	clearNativeToolTracking(binding);
 }
 
 async function waitForPreviousTurn(
@@ -2221,6 +2353,82 @@ function cancelPiTools(binding: Binding, reason: string): void {
 		pending.resolve({ content: [{ type: "text", text: reason }], isError: true });
 	}
 	binding.pendingTools.clear();
+}
+
+function isMcpToolCall(meta: unknown, title?: string): boolean {
+	if (meta && typeof meta === "object") {
+		const record = meta as Record<string, unknown>;
+		if (record.is_mcp_tool_call === true) return true;
+		if (record.mcp && typeof record.mcp === "object") return true;
+	}
+	if (typeof title === "string" && (/^pi-bridge_/u.test(title) || /\bcall_mcp_tool\b/iu.test(title))) {
+		return true;
+	}
+	return false;
+}
+
+function isNativeExecutePermission(request: RequestPermissionRequest): boolean {
+	const call = request.toolCall;
+	if (!call) return false;
+	if (isMcpToolCall((call as { _meta?: unknown })._meta, call.title ?? undefined)) return false;
+	if (call.kind === "execute") return true;
+	return typeof call.title === "string" && /\brun_command\b/iu.test(call.title);
+}
+
+function selectPermissionOption(
+	options: RequestPermissionRequest["options"],
+	preferredKinds: readonly string[],
+): RequestPermissionResponse {
+	for (const kind of preferredKinds) {
+		const match = options.find((option) => option.kind === kind);
+		if (match) {
+			return { outcome: { outcome: "selected", optionId: match.optionId } };
+		}
+	}
+	return { outcome: { outcome: "cancelled" } };
+}
+
+function trackInFlightNativeTool(
+	binding: Binding,
+	update: SessionNotification["update"],
+	now: number,
+): void {
+	if (update.sessionUpdate !== "tool_call" && update.sessionUpdate !== "tool_call_update") return;
+	const id = update.toolCallId;
+	if (!id || !binding.inFlightNativeTools || !binding.ignoredMcpToolCallIds) return;
+	const terminal = update.status === "completed" || update.status === "failed";
+	if (terminal) {
+		binding.inFlightNativeTools.delete(id);
+		binding.ignoredMcpToolCallIds.delete(id);
+		return;
+	}
+	const meta = (update as { _meta?: unknown })._meta;
+	const title = typeof update.title === "string" ? update.title : undefined;
+	if (isMcpToolCall(meta, title)) {
+		binding.inFlightNativeTools.delete(id);
+		binding.ignoredMcpToolCallIds.add(id);
+		return;
+	}
+	if (binding.ignoredMcpToolCallIds.has(id)) return;
+	const cleanTitle = (title ?? id).replace(/\s+/gu, " ").trim().slice(0, 120) || "tool";
+	const existing = binding.inFlightNativeTools.get(id);
+	if (existing) {
+		if (title) existing.title = cleanTitle;
+		if (update.kind) existing.kind = update.kind;
+		return;
+	}
+	if (update.sessionUpdate === "tool_call" || update.status === "pending" || update.status === "in_progress") {
+		binding.inFlightNativeTools.set(id, {
+			title: cleanTitle,
+			...(update.kind ? { kind: update.kind } : {}),
+			startedAt: now,
+		});
+	}
+}
+
+function clearNativeToolTracking(binding: Binding): void {
+	binding.inFlightNativeTools?.clear();
+	binding.ignoredMcpToolCallIds?.clear();
 }
 
 async function raceAuthentication<T>(

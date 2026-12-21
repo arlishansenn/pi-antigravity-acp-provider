@@ -14,14 +14,18 @@ import {
 	updateAntigravityAcpRuntime,
 } from "../src/acp/setup.js";
 import {
+	isNativeShellMode,
 	isPermissionMode,
 	isRuntimeUpdateMode,
 	isToolActivityMode,
 	loadConfig,
+	nativeShellModeLabel,
 	permissionModeLabel,
+	saveNativeShellMode,
 	savePermissionMode,
 	saveRuntimeUpdateMode,
 	saveToolActivityMode,
+	type NativeShellMode,
 	type PermissionMode,
 } from "../src/config.js";
 import {
@@ -221,6 +225,35 @@ export function registerAntigravityAcp(pi: ExtensionAPI, connectionFactory?: Ant
 				ctx.ui.notify(`Antigravity tool activity: ${requested}`, "info");
 				return;
 			}
+			if (command === "native-shell" || command.startsWith("native-shell ")) {
+				let requested = command.slice("native-shell".length).trim().toLowerCase().replaceAll("-", "_");
+				if (!requested) {
+					const choices = [
+						"prefer-pi — block Antigravity native run_command when Pi bash is bridged (default)",
+						"allow — allow Antigravity native run_command alongside Pi bash",
+					];
+					const selected = await ctx.ui.select("Antigravity native shell policy", choices);
+					if (!selected) return;
+					requested = selected.split(" ", 1)[0]!.replaceAll("-", "_");
+				}
+				if (!isNativeShellMode(requested)) {
+					ctx.ui.notify(
+						"Usage: /antigravity-acp native-shell [prefer-pi|allow]",
+						"warning",
+					);
+					return;
+				}
+				const mode: NativeShellMode = requested;
+				await runtime.setNativeShellMode(mode);
+				saveNativeShellMode(mode);
+				ctx.ui.notify(
+					mode === "prefer_pi"
+						? "Antigravity native shell policy: prefer-pi. Native run_command is blocked when Pi bash is bridged."
+						: "Antigravity native shell policy: allow. Native run_command may run alongside Pi bash.",
+					mode === "allow" ? "warning" : "info",
+				);
+				return;
+			}
 			if (command === "reset" || command.startsWith("reset ")) {
 				const requested = command.slice("reset".length).trim().toLowerCase();
 				if (requested === "--all" || requested === "all") {
@@ -253,7 +286,7 @@ export function registerAntigravityAcp(pi: ExtensionAPI, connectionFactory?: Ant
 			const verbose = command === "doctor --verbose";
 			if (command !== "doctor" && command !== "status" && !verbose) {
 				ctx.ui.notify(
-					"Usage: /antigravity-acp [setup|doctor|status|quota|reset|update|updates|logout|account|qualify|permissions|tool-activity]",
+					"Usage: /antigravity-acp [setup|doctor|status|quota|reset|update|updates|logout|account|qualify|permissions|native-shell|tool-activity]",
 					"warning",
 				);
 				return;
@@ -279,12 +312,16 @@ export function registerAntigravityAcp(pi: ExtensionAPI, connectionFactory?: Ant
 					`Authentication: ${auth.status}${auth.authType ? ` (${auth.authType})` : ""}`,
 					`Credential storage (preflight): ${describeCredentialStorage()}`,
 					`Requested permission mode: ${permissionModeLabel(snapshot.permissionMode)}`,
+					`Native shell policy: ${nativeShellModeLabel(snapshot.nativeShellMode)}`,
 					`Tool activity mode: ${snapshot.toolActivityMode}`,
 					`Active bindings: ${snapshot.bindings}`,
 					rotationSummary,
 					formatMetrics(snapshot.metrics),
 					...snapshot.processes.flatMap((item) => [
-						`• pid=${item.pid ?? "?"} generation=${item.generation} session=${item.sessionId} model=${item.modelId} confirmedMode=${item.confirmedPermissionMode} alive=${item.alive} restored=${item.restored} agent=${item.agentVersion ?? "?"} mcpHttp=${item.mcpHttp} permission=${item.waitingForPermission} tools=${item.waitingForTools} ignoredStdoutNoise=${item.ignoredStdoutNoiseLines}`,
+						`• pid=${item.pid ?? "?"} generation=${item.generation} session=${item.sessionId} model=${item.modelId} confirmedMode=${item.confirmedPermissionMode} alive=${item.alive} restored=${item.restored} agent=${item.agentVersion ?? "?"} mcpHttp=${item.mcpHttp} permission=${item.waitingForPermission} tools=${item.waitingForTools} nativeTools=${item.inFlightNativeTools.length} nativeShellRedirects=${item.nativeExecuteRedirects} ignoredStdoutNoise=${item.ignoredStdoutNoiseLines}`,
+						...(item.inFlightNativeTools.length > 0
+							? [`  in-flight native tools: ${item.inFlightNativeTools.map((tool) => `${tool.title}${tool.kind ? ` [${tool.kind}]` : ""} (${tool.elapsedMs}ms)`).join("; ")}`]
+							: []),
 						`  inference health: steps=${item.health.inferences} lastMs=${item.health.lastInferenceMs ?? "none"} recentMs=[${item.health.recentInferenceMs.join(",")}] maxMs=${item.health.maxInferenceMs ?? "none"} slowStreak=${item.health.consecutiveSlowInferences} pollution=${item.health.pollution ?? "none"}${item.health.pendingRotation ? " pendingRotation=true" : ""}`,
 						`  omitted Pi tools: ${item.omittedTools.length ? item.omittedTools.map((tool) => `${tool.name} (${tool.reason})`).join("; ") : "none"}`,
 						...(verbose && item.stderrTail ? [`  stderr (redacted): ${item.stderrTail}`] : []),

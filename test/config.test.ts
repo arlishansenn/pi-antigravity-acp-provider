@@ -6,14 +6,17 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 import {
 	DEFAULT_CONFIG_PATH,
 	LEGACY_GEMINI_CONFIG_PATH,
+	isNativeShellMode,
+	isToolActivityMode,
 	loadConfig,
+	nativeShellModeLabel,
 	resolveConfigPath,
 	resolveConfigRoot,
 	resolvePiAgentDir,
+	saveNativeShellMode,
 	savePermissionMode,
 	saveRuntimeUpdateMode,
 	saveToolActivityMode,
-	isToolActivityMode,
 } from "../src/config.js";
 
 const directories: string[] = [];
@@ -34,11 +37,42 @@ describe("permission configuration", () => {
 		const directory = fs.mkdtempSync(path.join(os.tmpdir(), "antigravity-acp-config-"));
 		directories.push(directory);
 		const file = path.join(directory, "nested", "config.json");
-		expect(loadConfig(file)).toEqual({ permissions: "yolo", runtimeUpdates: "automatic", toolActivity: "compact" });
+		expect(loadConfig(file)).toEqual({
+			permissions: "yolo",
+			runtimeUpdates: "automatic",
+			toolActivity: "compact",
+			nativeShell: "prefer_pi",
+		});
 		saveRuntimeUpdateMode("notify", file);
 		savePermissionMode("auto_edit", file);
 		saveToolActivityMode("off", file);
-		expect(loadConfig(file)).toEqual({ permissions: "auto_edit", runtimeUpdates: "notify", toolActivity: "off" });
+		saveNativeShellMode("allow", file);
+		expect(loadConfig(file)).toEqual({
+			permissions: "auto_edit",
+			runtimeUpdates: "notify",
+			toolActivity: "off",
+			nativeShell: "allow",
+		});
+	});
+
+	it("validates and persists nativeShell modes while defaulting invalid values to prefer_pi", () => {
+		const directory = fs.mkdtempSync(path.join(os.tmpdir(), "antigravity-acp-native-shell-"));
+		directories.push(directory);
+		const file = path.join(directory, "config.json");
+
+		expect(isNativeShellMode("prefer_pi")).toBe(true);
+		expect(isNativeShellMode("allow")).toBe(true);
+		expect(isNativeShellMode("deny")).toBe(false);
+		expect(nativeShellModeLabel("prefer_pi")).toBe("prefer-pi");
+		expect(nativeShellModeLabel("allow")).toBe("allow");
+
+		fs.writeFileSync(file, JSON.stringify({ permissions: "yolo", runtimeUpdates: "automatic", nativeShell: "bogus" }));
+		expect(loadConfig(file).nativeShell).toBe("prefer_pi");
+
+		saveNativeShellMode("allow", file);
+		expect(loadConfig(file).nativeShell).toBe("allow");
+		saveNativeShellMode("prefer_pi", file);
+		expect(loadConfig(file).nativeShell).toBe("prefer_pi");
 	});
 
 	it("validates and persists toolActivity modes while defaulting invalid values to compact", () => {
@@ -83,9 +117,19 @@ describe("permission configuration", () => {
 		expect(resolveConfigRoot()).toBe(path.join(customAgentDir, "antigravity-acp-provider"));
 		expect(resolveConfigPath()).toBe(path.join(customAgentDir, "antigravity-acp-provider", "config.json"));
 
-		expect(loadConfig()).toEqual({ permissions: "yolo", runtimeUpdates: "automatic", toolActivity: "compact" });
+		expect(loadConfig()).toEqual({
+			permissions: "yolo",
+			runtimeUpdates: "automatic",
+			toolActivity: "compact",
+			nativeShell: "prefer_pi",
+		});
 		savePermissionMode("default");
-		expect(loadConfig()).toEqual({ permissions: "default", runtimeUpdates: "automatic", toolActivity: "compact" });
+		expect(loadConfig()).toEqual({
+			permissions: "default",
+			runtimeUpdates: "automatic",
+			toolActivity: "compact",
+			nativeShell: "prefer_pi",
+		});
 
 		const configFile = path.join(customAgentDir, "antigravity-acp-provider", "config.json");
 		expect(fs.existsSync(configFile)).toBe(true);
@@ -122,7 +166,12 @@ describe("permission configuration", () => {
 			JSON.stringify({ permissions: "auto_edit", runtimeUpdates: "manual" }),
 		);
 
-		expect(loadConfig()).toEqual({ permissions: "auto_edit", runtimeUpdates: "manual", toolActivity: "compact" });
+		expect(loadConfig()).toEqual({
+			permissions: "auto_edit",
+			runtimeUpdates: "manual",
+			toolActivity: "compact",
+			nativeShell: "prefer_pi",
+		});
 		const targetFile = path.join(fakeHome, ".pi", "agent", "antigravity-acp-provider", "config.json");
 		expect(fs.existsSync(targetFile)).toBe(true);
 	});
@@ -143,7 +192,12 @@ describe("permission configuration", () => {
 		directories.push(customAgentDir);
 		process.env.PI_CODING_AGENT_DIR = customAgentDir;
 
-		expect(loadConfig()).toEqual({ permissions: "auto_edit", runtimeUpdates: "notify", toolActivity: "compact" });
+		expect(loadConfig()).toEqual({
+			permissions: "auto_edit",
+			runtimeUpdates: "notify",
+			toolActivity: "compact",
+			nativeShell: "prefer_pi",
+		});
 		const targetFile = path.join(customAgentDir, "antigravity-acp-provider", "config.json");
 		expect(fs.existsSync(targetFile)).toBe(true);
 		expect(fs.readFileSync(path.join(defaultAntigravityDir, "config.json"), "utf8")).toBe(
@@ -165,10 +219,20 @@ describe("permission configuration", () => {
 		fs.mkdirSync(path.dirname(target), { recursive: true });
 		const existing = JSON.stringify({ permissions: "default", runtimeUpdates: "manual" });
 		fs.writeFileSync(target, existing);
-		expect(loadConfig()).toEqual({ permissions: "default", runtimeUpdates: "manual", toolActivity: "compact" });
+		expect(loadConfig()).toEqual({
+			permissions: "default",
+			runtimeUpdates: "manual",
+			toolActivity: "compact",
+			nativeShell: "prefer_pi",
+		});
 		expect(fs.readFileSync(target, "utf8")).toBe(existing);
 		fs.unlinkSync(target);
-		expect(loadConfig()).toEqual({ permissions: "yolo", runtimeUpdates: "automatic", toolActivity: "compact" });
+		expect(loadConfig()).toEqual({
+			permissions: "yolo",
+			runtimeUpdates: "automatic",
+			toolActivity: "compact",
+			nativeShell: "prefer_pi",
+		});
 		expect(fs.existsSync(path.join(path.dirname(target), "sessions.json"))).toBe(false);
 		expect(fs.existsSync(path.join(source, "sessions.json"))).toBe(true);
 	});
