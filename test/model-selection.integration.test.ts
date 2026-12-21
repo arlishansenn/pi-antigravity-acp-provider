@@ -238,4 +238,58 @@ describe("model selection integration", () => {
 			expect(connections).toHaveLength(2);
 		} finally { await runtime.close(); fs.rmSync(directory, { recursive: true, force: true }); }
 	});
+
+	it("discovers per-model thinking_level tiers without ghost -xhigh entries and switches warm sessions from 3-tier to 4-tier xhigh", async () => {
+		const runtime = new AntigravityRuntime((options) => connection("per-model-tiers", options));
+		const { provider } = createAntigravityProvider(runtime);
+		try {
+			await provider.refreshModels!({
+				allowNetwork: true,
+				signal: new AbortController().signal,
+				publish: async ({ update }) => { update?.(); return true; },
+			});
+			const models = provider.getModels();
+			expect(models.map((model) => model.id)).toEqual([
+				"gemini-4-neon",
+				"gemini-4-carbon",
+				"claude-opus-5-5",
+			]);
+			const neon = models.find((model) => model.id === "gemini-4-neon")!;
+			const carbon = models.find((model) => model.id === "gemini-4-carbon")!;
+			const opus = models.find((model) => model.id === "claude-opus-5-5")!;
+			expect(neon.thinkingLevelMap).toMatchObject({
+				low: "gemini-4-neon-low",
+				medium: "gemini-4-neon-medium",
+				high: "gemini-4-neon-high",
+				xhigh: "gemini-4-neon-xhigh",
+				max: null,
+			});
+			expect(carbon.thinkingLevelMap).toMatchObject({
+				low: "gemini-4-carbon-low",
+				medium: "gemini-4-carbon-medium",
+				high: "gemini-4-carbon-high",
+				xhigh: null,
+				max: null,
+			});
+			expect(opus.thinkingLevelMap?.xhigh).toBeNull();
+
+			// Carbon does not support xhigh; streaming with reasoning="xhigh" clamps to high without triggering -32602.
+			const firstContext = { messages: [{ role: "user" as const, content: "turn 1", timestamp: 1 }] };
+			const first = await runtime.stream(carbon, firstContext, { sessionId: "per-model-warm", reasoning: "xhigh" }).stream.result();
+			expect(first.content).toEqual([{ type: "text", text: "gemini-4-carbon/high" }]);
+			const generation = (await runtime.snapshot()).processes[0]?.generation;
+
+			// Warm session is now on Carbon (whose live thinking_level selector lacks xhigh).
+			// Switching to Neon xhigh must still split base+effort and confirm xhigh on the same warm session.
+			const second = await runtime.stream(
+				neon,
+				{ messages: [...firstContext.messages, first, { role: "user", content: "turn 2", timestamp: 2 }] },
+				{ sessionId: "per-model-warm", reasoning: "xhigh" },
+			).stream.result();
+			expect(second.content).toEqual([{ type: "text", text: "gemini-4-neon/xhigh" }]);
+			expect((await runtime.snapshot()).processes[0]?.generation).toBe(generation);
+		} finally {
+			await runtime.close();
+		}
+	});
 });

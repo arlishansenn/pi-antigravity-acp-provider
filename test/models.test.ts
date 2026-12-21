@@ -91,6 +91,122 @@ describe("projectModels", () => {
 		expect(models[0]?.thinkingLevelMap).toBeUndefined();
 	});
 
+	it("updates offline fallback tiers for Neon, Helium, Carbon, and Claude without enabling max", () => {
+		const byId = new Map(FALLBACK_MODELS.map((model) => [model.id, model]));
+		for (const id of ["gemini-4-neon", "gemini-4-hydrogen", "gemini-helium"]) {
+			expect(byId.get(id)?.thinkingLevelMap).toMatchObject({
+				low: `${id}-low`,
+				medium: `${id}-medium`,
+				high: `${id}-high`,
+				xhigh: `${id}-xhigh`,
+				max: null,
+			});
+		}
+		for (const id of ["gemini-4-carbon", "claude-opus-5-5", "claude-sonnet-5-5"]) {
+			expect(byId.get(id)?.thinkingLevelMap).toMatchObject({
+				low: `${id}-low`,
+				medium: `${id}-medium`,
+				high: `${id}-high`,
+				xhigh: null,
+				max: null,
+			});
+		}
+		for (const model of FALLBACK_MODELS) {
+			if (model.thinkingLevelMap) expect(model.thinkingLevelMap.max).toBeNull();
+		}
+	});
+
+	it("collapses (Extra) effort labels and groups by canonical baseId when display names differ from titleFromId", () => {
+		const models = projectModels([
+			{ modelId: "gemini-4-neon-xhigh", name: "Gemini Neon (Extra)" },
+			{ modelId: "gemini-4-neon-high", name: "Gemini Neon (High)" },
+			{ modelId: "gemini-4-neon-medium", name: "Gemini Neon (Medium)" },
+			{ modelId: "gemini-4-neon-low", name: "Gemini Neon (Low)" },
+			// Unrecognized parenthetical label listed first must still merge by baseId and keep the friendly display name.
+			{ modelId: "gemini-4-hydrogen-xhigh", name: "Gemini Hydrogen (Ultra)" },
+			{ modelId: "gemini-4-hydrogen-high", name: "Gemini Hydrogen (High)" },
+			{ modelId: "gemini-4-hydrogen-medium", name: "Gemini Hydrogen (Medium)" },
+			{ modelId: "gemini-4-hydrogen-low", name: "Gemini Hydrogen (Low)" },
+			{ modelId: "claude-opus-5-5-high", name: "Claude Opus 5.5 (High)" },
+			{ modelId: "claude-opus-5-5-medium", name: "Claude Opus 5.5 (Medium)" },
+			{ modelId: "claude-opus-5-5-low", name: "Claude Opus 5.5 (Low)" },
+			{ modelId: "claude-opus-5-5-xhigh", name: "Claude Opus 5.5 (Custom)" },
+		]);
+
+		expect(models.map((model) => ({ id: model.id, name: model.name }))).toEqual([
+			{ id: "gemini-4-neon", name: "Gemini Neon" },
+			{ id: "gemini-4-hydrogen", name: "Gemini Hydrogen" },
+			{ id: "claude-opus-5-5", name: "Claude Opus 5.5" },
+		]);
+		for (const model of models) {
+			expect(model.thinkingLevelMap).toMatchObject({
+				low: `${model.id}-low`,
+				medium: `${model.id}-medium`,
+				high: `${model.id}-high`,
+				xhigh: `${model.id}-xhigh`,
+				max: null,
+			});
+			expect(resolveAcpModelId(model, "xhigh")).toBe(`${model.id}-xhigh`);
+		}
+	});
+
+	it("projects the 21-item per-model inventory into 6 base models with accurate xhigh support", () => {
+		const models = projectModels([
+			{ modelId: "gemini-4-neon-high", name: "Gemini Neon (High)" },
+			{ modelId: "gemini-4-neon-xhigh", name: "Gemini Neon (XHigh)" },
+			{ modelId: "gemini-4-neon-medium", name: "Gemini Neon (Medium)" },
+			{ modelId: "gemini-4-neon-low", name: "Gemini Neon (Low)" },
+			{ modelId: "gemini-4-carbon-medium", name: "Gemini Carbon (Medium)" },
+			{ modelId: "gemini-4-carbon-high", name: "Gemini Carbon (High)" },
+			{ modelId: "gemini-4-carbon-low", name: "Gemini Carbon (Low)" },
+			{ modelId: "gemini-helium-high", name: "Gemini Helium (High)" },
+			{ modelId: "gemini-helium-xhigh", name: "Gemini Helium (XHigh)" },
+			{ modelId: "gemini-helium-medium", name: "Gemini Helium (Medium)" },
+			{ modelId: "gemini-helium-low", name: "Gemini Helium (Low)" },
+			{ modelId: "gemini-4-hydrogen-high", name: "Gemini Hydrogen (High)" },
+			{ modelId: "gemini-4-hydrogen-xhigh", name: "Gemini Hydrogen (XHigh)" },
+			{ modelId: "gemini-4-hydrogen-medium", name: "Gemini Hydrogen (Medium)" },
+			{ modelId: "gemini-4-hydrogen-low", name: "Gemini Hydrogen (Low)" },
+			{ modelId: "claude-opus-5-5-low", name: "Claude Opus 5.5 (Low)" },
+			{ modelId: "claude-opus-5-5-medium", name: "Claude Opus 5.5 (Medium)" },
+			{ modelId: "claude-opus-5-5-high", name: "Claude Opus 5.5 (High)" },
+			{ modelId: "claude-sonnet-5-5-low", name: "Claude Sonnet 5.5 (Low)" },
+			{ modelId: "claude-sonnet-5-5-medium", name: "Claude Sonnet 5.5 (Medium)" },
+			{ modelId: "claude-sonnet-5-5-high", name: "Claude Sonnet 5.5 (High)" },
+		]);
+
+		expect(models.map((model) => model.id)).toEqual([
+			"gemini-4-neon",
+			"gemini-4-carbon",
+			"gemini-helium",
+			"gemini-4-hydrogen",
+			"claude-opus-5-5",
+			"claude-sonnet-5-5",
+		]);
+		const byId = new Map(models.map((model) => [model.id, model]));
+		for (const id of ["gemini-4-neon", "gemini-helium", "gemini-4-hydrogen"]) {
+			expect(byId.get(id)?.thinkingLevelMap).toMatchObject({
+				low: `${id}-low`,
+				medium: `${id}-medium`,
+				high: `${id}-high`,
+				xhigh: `${id}-xhigh`,
+				max: null,
+			});
+		}
+		for (const id of ["gemini-4-carbon", "claude-opus-5-5", "claude-sonnet-5-5"]) {
+			const model = byId.get(id)!;
+			expect(model.thinkingLevelMap).toMatchObject({
+				low: `${id}-low`,
+				medium: `${id}-medium`,
+				high: `${id}-high`,
+				xhigh: null,
+				max: null,
+			});
+			// Clamping prevents ever sending an unsupported xhigh level to the server.
+			expect(resolveAcpModelId(model, "xhigh")).toBe(`${id}-high`);
+		}
+	});
+
 	it("registers separate Google-account and API-key login methods", async () => {
 		const { provider, runtime } = createAntigravityProvider();
 		try {
