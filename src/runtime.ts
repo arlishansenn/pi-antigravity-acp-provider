@@ -338,6 +338,7 @@ export class AntigravityRuntime {
 		if (this.ensureAgent) await ensureAntigravityAcpReady();
 		if (signal?.aborted) throw abortError();
 		this.assertEpoch(epoch);
+		let sessionId: string | undefined;
 		const cwd = process.cwd();
 		const connection = this.createConnection({ cwd });
 		try {
@@ -346,10 +347,12 @@ export class AntigravityRuntime {
 			await authenticateForCredential(connection, initialize, apiKey, signal);
 			this.assertEpoch(epoch);
 			const session = await connection.newSession(cwd, signal);
+			sessionId = session.sessionId;
 			this.assertEpoch(epoch);
 			return sessionModels(session)?.availableModels ?? [];
 		} finally {
 			await connection.close();
+			removeExitedSessionFiles(connection, sessionId);
 		}
 	}
 
@@ -412,8 +415,7 @@ export class AntigravityRuntime {
 			return parseUsageQuota(text);
 		} finally {
 			await connection.close();
-			// agy keeps no index and offers no delete RPC; remove the files only once the process is gone (close() can give up on a process that ignored SIGKILL).
-			if (sessionId && !connection.process.alive) removeConversation(sessionId);
+			removeExitedSessionFiles(connection, sessionId);
 		}
 	}
 
@@ -428,6 +430,7 @@ export class AntigravityRuntime {
 		this.assertEpoch(epoch);
 		const useManualOAuth = manualInteraction !== undefined && shouldUseHeadlessOAuth();
 		const relay = useManualOAuth ? new HeadlessOAuthRelay() : undefined;
+		let sessionId: string | undefined;
 		const cwd = process.cwd();
 		const connection = this.createConnection({
 			cwd,
@@ -476,11 +479,12 @@ export class AntigravityRuntime {
 			}
 			await authentication;
 			this.assertEpoch(epoch);
-			await connection.newSession(cwd, signal);
+			sessionId = (await connection.newSession(cwd, signal)).sessionId;
 			this.assertEpoch(epoch);
 		} finally {
 			relay?.dispose();
 			await connection.close();
+			removeExitedSessionFiles(connection, sessionId);
 		}
 	}
 
@@ -493,6 +497,7 @@ export class AntigravityRuntime {
 		const epoch = this.bindingEpoch;
 		if (this.ensureAgent) await ensureAntigravityAcpReady(onProgress);
 		this.assertEpoch(epoch);
+		let sessionId: string | undefined;
 		const cwd = process.cwd();
 		const connection = this.createConnection({ cwd });
 		try {
@@ -500,10 +505,11 @@ export class AntigravityRuntime {
 			this.assertEpoch(epoch);
 			await authenticateForCredential(connection, initialize, apiKey, signal);
 			this.assertEpoch(epoch);
-			await connection.newSession(cwd, signal);
+			sessionId = (await connection.newSession(cwd, signal)).sessionId;
 			this.assertEpoch(epoch);
 		} finally {
 			await connection.close();
+			removeExitedSessionFiles(connection, sessionId);
 		}
 	}
 
@@ -654,7 +660,7 @@ export class AntigravityRuntime {
 
 	close(): Promise<void> {
 		this.disposed = true;
-		return this.closePromise ??= this.closeBindings();
+		return this.closePromise ??= this.closeBindings().then(() => undefined);
 	}
 
 	/** Closes one Pi session's binding but keeps its saved record so a later turn can resume it. */
@@ -687,6 +693,9 @@ export class AntigravityRuntime {
 		}
 		const hadSaved = saved !== undefined || this.sessionStore?.get(piSessionId) !== undefined;
 		this.sessionStore?.remove(piSessionId);
+		if (saved?.acpSessionId && saved.acpSessionId !== binding?.session.sessionId) {
+			removeConversation(saved.acpSessionId);
+		}
 		const removedSaved = hadSaved;
 		if (closedActive || removedSaved) {
 			this.rotationLedger.record(key, {
@@ -707,14 +716,20 @@ export class AntigravityRuntime {
 	async resetAllSessions(): Promise<{ closedBindings: number; clearedSaved: boolean }> {
 		const closedBindings = this.bindings.size;
 		this.queues.clear();
-		await this.closeBindings();
+		const handledSessions = await this.closeBindings(true);
 		this.rotationLedger.clear();
+		const saved = this.sessionStore?.list() ?? [];
 		const clearedSaved = this.sessionStore !== undefined;
 		this.sessionStore?.clear();
+		for (const record of saved) {
+			if (!handledSessions.has(record.acpSessionId)) {
+				removeConversation(record.acpSessionId);
+			}
+		}
 		return { closedBindings, clearedSaved };
 	}
 
-	private async closeBindings(): Promise<void> {
+	private async closeBindings(removeConversations = false): Promise<Set<string>> {
 		this.bindingEpoch += 1;
 		const pending = [...this.bindings.values()];
 		this.bindings.clear();
@@ -726,15 +741,21 @@ export class AntigravityRuntime {
 		this.syncIdleCleanupTimer(true);
 		// Includes authentication/discovery and sessions still initializing, not just warm bindings.
 		await Promise.allSettled([...this.activeConnections].map((connection) => connection.close()));
+		const handledSessions = new Set<string>();
 		await Promise.allSettled(
 			pending.map(async (binding) => {
 				const value = await binding;
+				handledSessions.add(value.session.sessionId);
 				await Promise.allSettled([
 					value.connection.close(),
 					value.bridge?.close() ?? Promise.resolve(),
 				]);
+				if (removeConversations || !value.piSessionId) {
+					removeExitedSessionFiles(value.connection, value.session.sessionId);
+				}
 			}),
 		);
+		return handledSessions;
 	}
 
 	private async runQueued(
@@ -1419,6 +1440,8 @@ export class AntigravityRuntime {
 		const cwd = process.cwd();
 		let binding: Binding | undefined;
 		let bridge: PiMcpBridge | undefined;
+		let session: AcpNewSessionResponse | undefined;
+		let restored = false;
 		const epoch = this.bindingEpoch;
 		const sessionEpoch = this.sessionEpoch(key);
 		const connection = this.createConnection({
@@ -1447,8 +1470,6 @@ export class AntigravityRuntime {
 			const mcpServers = mcpServer ? [mcpServer] : [];
 			const piSessionId = key.startsWith("sid:") ? key.slice(4) : undefined;
 			const saved = resumeState ?? (piSessionId ? this.sessionStore?.get(piSessionId) : undefined);
-			let session: AcpNewSessionResponse | undefined;
-			let restored = false;
 			if (saved?.cwd === cwd) {
 				if (initialize.agentCapabilities?.sessionCapabilities?.resume) {
 					try {
@@ -1562,6 +1583,7 @@ export class AntigravityRuntime {
 			return createdBinding;
 		} catch (error) {
 			await Promise.allSettled([connection.close(), bridge?.close() ?? Promise.resolve()]);
+			if (session && !restored) removeExitedSessionFiles(connection, session.sessionId);
 			throw error;
 		}
 	}
@@ -1806,6 +1828,12 @@ export class AntigravityRuntime {
 		cancelPiTools(binding, "Antigravity session closed before Pi returned the tool result");
 		clearNativeToolTracking(binding);
 		await Promise.allSettled([binding.connection.close(), binding.bridge?.close() ?? Promise.resolve()]);
+		const shouldRemoveConversation =
+			!binding.piSessionId ||
+			(removeSaved && this.sessionStore?.get(binding.piSessionId)?.acpSessionId !== binding.session.sessionId);
+		if (shouldRemoveConversation) {
+			removeExitedSessionFiles(binding.connection, binding.session.sessionId);
+		}
 	}
 
 	private touchBinding(binding: Binding): void {
@@ -2439,6 +2467,13 @@ async function raceAuthentication<T>(
 		step.then((value) => ({ authenticated: false as const, value })),
 		authentication.then(() => ({ authenticated: true as const })),
 	]);
+}
+
+function removeExitedSessionFiles(
+	connection: AntigravityAcpConnection,
+	sessionId: string | undefined,
+): void {
+	if (sessionId && !connection.process.alive) removeConversation(sessionId);
 }
 
 function isConnectionDead(connection: AntigravityAcpConnection): boolean {

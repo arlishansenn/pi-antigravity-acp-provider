@@ -238,8 +238,6 @@ async function bundleProviderModules() {
 	const bundleAcpDir = path.join(bundleRoot, "src", "acp");
 	fs.mkdirSync(bundleAcpDir, { recursive: true });
 
-	// Mirror the package layout expected by import.meta.url lookups in src/acp/*.ts
-	// and expose repoRoot/node_modules for packages: "external" ESM imports.
 	fs.symlinkSync(path.join(repoRoot, "node_modules"), path.join(bundleRoot, "node_modules"));
 	fs.symlinkSync(
 		path.join(repoRoot, "runtime-manifest.json"),
@@ -494,10 +492,8 @@ async function main() {
 	try {
 		setupIsolatedDirs();
 
-		// Snapshot 0: clean isolated GEMINI_HOME before any ACP call.
 		recordPhase("0-initial", { emptyDisk: true, savedAcpSessionIds: [] });
 
-		// Phase 1: in-process discoverModels + ephemeral cacheRetention="none" turn.
 		process.env.GEMINI_HOME = isolatedGeminiHome;
 		process.env.PI_CODING_AGENT_DIR = isolatedPiAgentDir;
 		const { runtimeMod, providerMod } = await bundleProviderModules();
@@ -558,7 +554,6 @@ async function main() {
 			...(writer.message.errorMessage ? { errorMessage: writer.message.errorMessage } : {}),
 		};
 
-		// Wait briefly for the post-turn ephemeral dropBinding() + child exit to settle.
 		await waitUntil(async () => {
 			const snap = await phase1Runtime.snapshot();
 			if (snap.bindings !== 0) return false;
@@ -586,7 +581,6 @@ async function main() {
 		await phase1Runtime.close();
 		phase1Runtime = undefined;
 
-		// Phase 2: live pi --mode rpc persistent turn 1 -> /antigravity-acp reset -> turn 2 -> clean exit.
 		rpcClient = createRpcClient(eventsLog, stderrLog);
 		const stateId = rpcClient.sendRpc({ type: "get_state" });
 		const stateResp = await rpcClient.waitForEvent(
@@ -611,7 +605,6 @@ async function main() {
 		summary.sessions.sessionId1 = sessionId1;
 
 		if (sessionId1) {
-			// Allow any background startup refreshModels child to finish exiting before snapshotting.
 			await waitUntil(() => {
 				const disk = readDiskSnapshot("turn1-settle");
 				return (

@@ -46,6 +46,10 @@ export class AcpSessionStore {
 		withStoreLock(this.file, () => this.write(this.read().filter((record) => record.piSessionId !== piSessionId)));
 	}
 
+	list(): SavedSessionRecord[] {
+		return this.read();
+	}
+
 	clear(): void {
 		withStoreLock(this.file, () => fs.rmSync(this.file, { force: true }));
 	}
