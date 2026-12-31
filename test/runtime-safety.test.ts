@@ -1054,20 +1054,26 @@ describe("live quota", () => {
 
 describe("throwaway conversations", () => {
 	const userSid = "0f8fad5b-d9cb-469f-a165-70867728950e";
+	const suffixes = [".db", ".db-shm", ".db-wal", ".meta"] as const;
+	const conversationFilesFor = (sid: string) => suffixes.map((suffix) => sid + suffix);
 	function conversationsIn(root: string, sids: "uuid" | "plain" = "uuid") {
 		const acp = path.join(root, "gemini", "antigravity-acp");
 		const conversations = path.join(acp, "conversations");
+		const brain = path.join(acp, "brain");
 		fs.mkdirSync(conversations, { recursive: true });
-		for (const suffix of [".db", ".db-shm", ".db-wal", ".meta"]) fs.writeFileSync(path.join(conversations, userSid + suffix), "user");
+		for (const suffix of suffixes) fs.writeFileSync(path.join(conversations, userSid + suffix), "user");
+		fs.mkdirSync(path.join(brain, userSid), { recursive: true });
+		fs.writeFileSync(path.join(brain, userSid, "keep.txt"), "user");
 		fs.writeFileSync(path.join(acp, "acp_token.json"), "{}");
 		vi.stubEnv("GEMINI_HOME", path.join(root, "gemini"));
 		vi.stubEnv("FAKE_AGENT_CONVERSATIONS", sids);
 		return {
 			files: () => fs.readdirSync(conversations).sort(),
+			brains: () => (fs.existsSync(brain) ? fs.readdirSync(brain).sort() : []),
 			token: () => fs.existsSync(path.join(acp, "acp_token.json")),
 		};
 	}
-	const userFiles = [".db", ".db-shm", ".db-wal", ".meta"].map((suffix) => userSid + suffix).sort();
+	const userFiles = conversationFilesFor(userSid).sort();
 	afterEach(() => { vi.unstubAllEnvs(); });
 
 	it("removes the conversation a quota read creates and nothing else", async () => {
@@ -1077,6 +1083,16 @@ describe("throwaway conversations", () => {
 		await connections[0]!.process.exited;
 		expect(store.files()).toEqual(userFiles);
 		expect(store.token()).toBe(true);
+	});
+
+	it("removes the brain directory a quota read creates and nothing else", async () => {
+		const { root, runtime, connections } = setup();
+		const disk = conversationsIn(root);
+		expect((await runtime.quota(undefined)).groups).toHaveLength(3);
+		await connections[0]!.process.exited;
+		expect(disk.files()).toEqual(userFiles);
+		expect(disk.brains()).toEqual([userSid]);
+		expect(disk.token()).toBe(true);
 	});
 
 	it("keeps the conversation of a user turn", async () => {
@@ -1096,6 +1112,204 @@ describe("throwaway conversations", () => {
 		await runtime.quota(undefined);
 		await connections[0]!.process.exited;
 		expect(store.files()).toEqual([...userFiles, "fake-session.db", "fake-session.db-shm", "fake-session.db-wal", "fake-session.meta"].sort());
+	});
+
+	it("removes the conversation and brain directory created by discoverModels", async () => {
+		const { root, runtime, connections } = setup();
+		const disk = conversationsIn(root);
+		expect(await runtime.discoverModels("test-key")).toHaveLength(2);
+		await connections[0]!.process.exited;
+		expect(disk.files()).toEqual(userFiles);
+		expect(disk.brains()).toEqual([userSid]);
+		expect(disk.token()).toBe(true);
+	});
+
+	it("removes the conversation and brain directory created by verifyApiKey", async () => {
+		const { root, runtime, connections } = setup();
+		const disk = conversationsIn(root);
+		await runtime.verifyApiKey("test-key");
+		await connections[0]!.process.exited;
+		expect(disk.files()).toEqual(userFiles);
+		expect(disk.brains()).toEqual([userSid]);
+		expect(disk.token()).toBe(true);
+	});
+
+	it("removes the conversation and brain directory created by loginGoogle", async () => {
+		const { root, runtime, connections } = setup();
+		const disk = conversationsIn(root);
+		await runtime.loginGoogle();
+		await connections[0]!.process.exited;
+		expect(disk.files()).toEqual(userFiles);
+		expect(disk.brains()).toEqual([userSid]);
+		expect(disk.token()).toBe(true);
+	});
+
+	it.each([
+		{ label: "cacheRetention=none", options: { sessionId: "ephemeral-sid", cacheRetention: "none" as const, apiKey: "test-key" } },
+		{ label: "missing sessionId", options: { apiKey: "test-key" } },
+	])("removes conversation and brain files after an ephemeral turn ($label)", async ({ options }) => {
+		const { root, runtime, connections } = setup();
+		const disk = conversationsIn(root);
+		const reply = await drain(runtime.stream(model, { messages: [user("summarize")] }, options));
+		expect(reply.stopReason).toBe("stop");
+		await connections[0]!.process.exited;
+		await vi.waitFor(() => {
+			expect(disk.files()).toEqual(userFiles);
+			expect(disk.brains()).toEqual([userSid]);
+		}, { timeout: 500 });
+		expect((await runtime.snapshot()).bindings).toBe(0);
+		expect(disk.token()).toBe(true);
+	});
+
+	it("removes discarded conversation and brain files on active resetSession while keeping unrelated saved sessions", async () => {
+		const fixture = setup();
+		const sessionStore = new AcpSessionStore(path.join(fixture.root, "sessions.json"));
+		const { root, runtime, connections } = setup(undefined, "yolo", sessionStore);
+		const disk = conversationsIn(root);
+
+		expect((await turn(runtime, [user("first")], "reset-a")).stopReason).toBe("stop");
+		expect((await turn(runtime, [user("second")], "reset-b")).stopReason).toBe("stop");
+		const acpA = sessionStore.get("reset-a")!.acpSessionId;
+		const acpB = sessionStore.get("reset-b")!.acpSessionId;
+		expect(acpA).not.toBe(acpB);
+
+		const result = await runtime.resetSession("reset-a");
+		await connections[0]!.process.exited;
+
+		expect(result).toEqual({ closedActive: true, removedSaved: true, previousSessionId: acpA });
+		expect(sessionStore.get("reset-a")).toBeUndefined();
+		expect(sessionStore.get("reset-b")?.acpSessionId).toBe(acpB);
+		expect(disk.files()).toEqual([...userFiles, ...conversationFilesFor(acpB)].sort());
+		expect(disk.brains()).toEqual([userSid, acpB].sort());
+		expect(disk.token()).toBe(true);
+	});
+
+	it("removes discarded conversation and brain files on cold resetSession after closeSession while keeping unrelated saved sessions", async () => {
+		const fixture = setup();
+		const sessionStore = new AcpSessionStore(path.join(fixture.root, "sessions.json"));
+		const { root, runtime, connections } = setup(undefined, "yolo", sessionStore);
+		const disk = conversationsIn(root);
+
+		expect((await turn(runtime, [user("first")], "cold-a")).stopReason).toBe("stop");
+		expect((await turn(runtime, [user("second")], "cold-b")).stopReason).toBe("stop");
+		const acpA = sessionStore.get("cold-a")!.acpSessionId;
+		const acpB = sessionStore.get("cold-b")!.acpSessionId;
+
+		await runtime.closeSession("cold-a");
+		await connections[0]!.process.exited;
+		expect(sessionStore.get("cold-a")?.acpSessionId).toBe(acpA);
+
+		const result = await runtime.resetSession("cold-a");
+
+		expect(result).toEqual({ closedActive: false, removedSaved: true, previousSessionId: acpA });
+		expect(sessionStore.get("cold-a")).toBeUndefined();
+		expect(sessionStore.get("cold-b")?.acpSessionId).toBe(acpB);
+		expect(disk.files()).toEqual([...userFiles, ...conversationFilesFor(acpB)].sort());
+		expect(disk.brains()).toEqual([userSid, acpB].sort());
+		expect(disk.token()).toBe(true);
+	});
+
+	it("removes active bindings' conversation and brain files on resetAllSessions while keeping unrelated user files", async () => {
+		const fixture = setup();
+		const sessionStore = new AcpSessionStore(path.join(fixture.root, "sessions.json"));
+		const { root, runtime, connections } = setup(undefined, "yolo", sessionStore);
+		const disk = conversationsIn(root);
+
+		expect((await turn(runtime, [user("first")], "all-a")).stopReason).toBe("stop");
+		expect((await turn(runtime, [user("second")], "all-b")).stopReason).toBe("stop");
+
+		const result = await runtime.resetAllSessions();
+		await Promise.all(connections.map((connection) => connection.process.exited));
+
+		expect(result).toEqual({ closedBindings: 2, clearedSaved: true });
+		expect(sessionStore.get("all-a")).toBeUndefined();
+		expect(sessionStore.get("all-b")).toBeUndefined();
+		expect(disk.files()).toEqual(userFiles);
+		expect(disk.brains()).toEqual([userSid]);
+		expect(disk.token()).toBe(true);
+	});
+
+	it("removes rotated-out conversation and brain files after native-binary rotation while keeping the replacement session", async () => {
+		const fixture = setup();
+		const sessionStore = new AcpSessionStore(path.join(fixture.root, "sessions.json"));
+		const { root, runtime, connections } = setup(undefined, "yolo", sessionStore, { rotationCooldownMs: 120_000 });
+		const disk = conversationsIn(root);
+		const options = { sessionId: "rotate-disk", apiKey: "test-key" };
+
+		const turn1 = await drain(
+			runtime.stream(model, { tools, messages: [user("native-view-file ok /tmp/report.pdf TOKEN_ROTATE", 1)] }, options),
+		);
+		expect(turn1.stopReason).toBe("stop");
+		await connections[0]!.process.exited;
+		const rotatedSid = (await runtime.snapshot()).rotations.entries[0]?.lastSessionId;
+		expect(rotatedSid).toBeTruthy();
+
+		await vi.waitFor(() => {
+			expect(disk.files()).toEqual(userFiles);
+			expect(disk.brains()).toEqual([userSid]);
+		}, { timeout: 500 });
+
+		const turn2 = await drain(
+			runtime.stream(
+				model,
+				{ tools, messages: [user("native-view-file ok /tmp/report.pdf TOKEN_ROTATE", 1), turn1, user("follow up", 2)] },
+				options,
+			),
+		);
+		expect(turn2.stopReason).toBe("stop");
+		const replacementSid = sessionStore.get("rotate-disk")!.acpSessionId;
+		expect(replacementSid).toBeTruthy();
+		expect(replacementSid).not.toBe(rotatedSid);
+		expect(disk.files()).toEqual([...userFiles, ...conversationFilesFor(replacementSid)].sort());
+		expect(disk.brains()).toEqual([userSid, replacementSid].sort());
+		expect(disk.token()).toBe(true);
+	});
+
+	it("removes the old conversation and brain files on prefix-rewind reconstruction while keeping the replacement session", async () => {
+		const fixture = setup();
+		const sessionStore = new AcpSessionStore(path.join(fixture.root, "sessions.json"));
+		const { root, runtime, connections } = setup(undefined, "yolo", sessionStore);
+		const disk = conversationsIn(root);
+
+		expect((await turn(runtime, [user("original", 1)], "rewind-disk")).stopReason).toBe("stop");
+		const originalSid = sessionStore.get("rewind-disk")!.acpSessionId;
+
+		expect((await turn(runtime, [user("rewound", 1), user("continue", 2)], "rewind-disk")).stopReason).toBe("stop");
+		await connections[0]!.process.exited;
+		const replacementSid = sessionStore.get("rewind-disk")!.acpSessionId;
+		expect(replacementSid).not.toBe(originalSid);
+
+		expect(disk.files()).toEqual([...userFiles, ...conversationFilesFor(replacementSid)].sort());
+		expect(disk.brains()).toEqual([userSid, replacementSid].sort());
+		expect(disk.token()).toBe(true);
+	});
+
+	it("preserves saved persistent sessions' conversation and brain files on closeSession and runtime.close", async () => {
+		const fixture = setup();
+		const sessionStore = new AcpSessionStore(path.join(fixture.root, "sessions.json"));
+		const { root, runtime, connections } = setup(undefined, "yolo", sessionStore);
+		const disk = conversationsIn(root);
+
+		expect((await turn(runtime, [user("keep a")], "keep-a")).stopReason).toBe("stop");
+		expect((await turn(runtime, [user("keep b")], "keep-b")).stopReason).toBe("stop");
+		const acpA = sessionStore.get("keep-a")!.acpSessionId;
+		const acpB = sessionStore.get("keep-b")!.acpSessionId;
+		const expectedFiles = [...userFiles, ...conversationFilesFor(acpA), ...conversationFilesFor(acpB)].sort();
+		const expectedBrains = [userSid, acpA, acpB].sort();
+
+		await runtime.closeSession("keep-a");
+		await connections[0]!.process.exited;
+		expect(sessionStore.get("keep-a")?.acpSessionId).toBe(acpA);
+		expect(disk.files()).toEqual(expectedFiles);
+		expect(disk.brains()).toEqual(expectedBrains);
+
+		await runtime.close();
+		await connections[1]!.process.exited;
+		expect(sessionStore.get("keep-a")?.acpSessionId).toBe(acpA);
+		expect(sessionStore.get("keep-b")?.acpSessionId).toBe(acpB);
+		expect(disk.files()).toEqual(expectedFiles);
+		expect(disk.brains()).toEqual(expectedBrains);
+		expect(disk.token()).toBe(true);
 	});
 });
 

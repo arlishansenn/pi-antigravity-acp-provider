@@ -10,7 +10,7 @@ TURN_TIMEOUT="${TURN_TIMEOUT:-300}"
 PROMPT='Call the tool verify_hold_and_steer once and wait for it. After it returns, if a message reached you while the tool was running, reply with exactly its STEER_TOKEN value and nothing else. Otherwise reply NO_STEER.'
 LARGE_PROMPT='Call the tool verify_hold_and_steer once and wait for it. Its tool output is dummy padding—do NOT call view_file or open any saved output.txt file. If Pi delivers a message containing STEER_TOKEN directly to you, reply with that STEER_TOKEN and nothing else; otherwise reply NO_STEER.'
 
-usage() { echo "usage: verify.sh doctor | agy-compliance | prefer-pi-bash | steer-tool | steer-large-tool | warm-pdf-reset | cleanup [EVIDENCE=<dir>] | all"; exit 2; }
+usage() { echo "usage: verify.sh doctor | agy-compliance | prefer-pi-bash | steer-tool | steer-large-tool | warm-pdf-reset | session-disk-cleanup | cleanup [EVIDENCE=<dir>] | all"; exit 2; }
 doctor() {
 	local ok=0 runtime
 	command -v "${PI_BIN}" >/dev/null 2>&1 || { echo "FAIL doctor: ${PI_BIN} not on PATH"; ok=1; }
@@ -19,6 +19,7 @@ doctor() {
 	[ -f "$SKILL_DIR/bin/steer-extension.ts" ] || { echo "FAIL doctor: $SKILL_DIR/bin/steer-extension.ts missing"; ok=1; }
 	[ -f "$SKILL_DIR/bin/prefer-pi-bash.mjs" ] || { echo "FAIL doctor: $SKILL_DIR/bin/prefer-pi-bash.mjs missing"; ok=1; }
 	[ -f "$SKILL_DIR/bin/warm-pdf-reset.mjs" ] || { echo "FAIL doctor: $SKILL_DIR/bin/warm-pdf-reset.mjs missing"; ok=1; }
+	[ -f "$SKILL_DIR/bin/session-disk-cleanup.mjs" ] || { echo "FAIL doctor: $SKILL_DIR/bin/session-disk-cleanup.mjs missing"; ok=1; }
 	[ -f "$SKILL_DIR/bin/agy-compliance.mjs" ] || { echo "FAIL doctor: $SKILL_DIR/bin/agy-compliance.mjs missing"; ok=1; }
 	[ -d "$REPO_ROOT/node_modules" ] || { echo "FAIL doctor: run npm ci in $REPO_ROOT first"; ok=1; }
 	runtime="${AGY_ACP_BIN:-$HOME/.local/opt/agy-acp/current/agy_acp_server.par}"
@@ -174,6 +175,33 @@ prefer_pi_bash() {
 	return "$status"
 }
 
+session_disk_cleanup() {
+	mkdir -p "$EVIDENCE_ROOT"
+	local evidence="$EVIDENCE_ROOT/$(date +%Y%m%d-%H%M%S)-session-disk-cleanup-$$"
+	mkdir -p "$evidence/sessions"
+	echo "$evidence" > "$EVIDENCE_ROOT/latest"
+	local scratch
+	scratch="$(mktemp -d "${TMPDIR:-/tmp}/verify-agy-disk-cleanup-XXXXXX")"
+	{
+		echo "case=session-disk-cleanup"
+		echo "repo=$REPO_ROOT"
+		echo "repo_head=$(git -C "$REPO_ROOT" rev-parse HEAD 2>/dev/null || echo no-git)"
+		echo "model=$MODEL"
+		echo "pi_version=$("${PI_BIN}" --version 2>/dev/null | head -1)"
+		echo "scratch=$scratch"
+	} > "$evidence/run.env"
+	local status=0
+	VERIFY_REPO_ROOT="$REPO_ROOT" \
+		VERIFY_EVIDENCE_DIR="$evidence" \
+		VERIFY_SCRATCH_DIR="$scratch" \
+		MODEL="$MODEL" \
+		PI_BIN="$PI_BIN" \
+		TURN_TIMEOUT="$TURN_TIMEOUT" \
+		node "$SKILL_DIR/bin/session-disk-cleanup.mjs" || status=$?
+	rm -rf "$scratch"
+	return "$status"
+}
+
 cleanup() {
 	local evidence="${EVIDENCE:-$(cat "$EVIDENCE_ROOT/latest" 2>/dev/null || true)}"
 	if [ -z "$evidence" ] || [ ! -d "$evidence" ]; then echo "nothing to clean up"; return 0; fi
@@ -189,7 +217,7 @@ cleanup() {
 	fi
 	local scratch
 	scratch="$(sed -n 's/^scratch=//p' "$evidence/run.env" 2>/dev/null || true)"
-	case "$scratch" in "${TMPDIR:-/tmp}"/verify-agy-steer-*|"${TMPDIR:-/tmp}"/verify-agy-prefer-pi-bash-*|"${TMPDIR:-/tmp}"/verify-agy-warm-pdf-*|"${TMPDIR:-/tmp}"/verify-agy-compliance-*) rm -rf "$scratch" ;; esac
+	case "$scratch" in "${TMPDIR:-/tmp}"/verify-agy-steer-*|"${TMPDIR:-/tmp}"/verify-agy-prefer-pi-bash-*|"${TMPDIR:-/tmp}"/verify-agy-warm-pdf-*|"${TMPDIR:-/tmp}"/verify-agy-disk-cleanup-*|"${TMPDIR:-/tmp}"/verify-agy-compliance-*) rm -rf "$scratch" ;; esac
 	echo "cleaned up processes and scratch dir from $evidence; evidence kept"
 }
 
@@ -200,6 +228,7 @@ case "${1:-}" in
 	steer-tool) steer_tool ;;
 	steer-large-tool) steer_large_tool ;;
 	warm-pdf-reset) warm_pdf_reset ;;
+	session-disk-cleanup) session_disk_cleanup ;;
 	cleanup) cleanup ;;
 	all)
 		ok=0
@@ -209,6 +238,7 @@ case "${1:-}" in
 		steer_tool || ok=1
 		steer_large_tool || ok=1
 		warm_pdf_reset || ok=1
+		session_disk_cleanup || ok=1
 		cleanup
 		exit "$ok"
 		;;

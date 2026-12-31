@@ -91,12 +91,24 @@ describe("Antigravity auth health", () => {
 
 describe("removeConversation", () => {
 	const sid = "0f8fad5b-d9cb-469f-a165-70867728950e";
+	const otherSid = "7c9e6679-7425-40de-944b-e07fc1f90ae7";
 	function conversations(names: string[]) {
 		const directory = root();
 		const dir = path.join(directory, "conversations");
+		const brain = path.join(directory, "brain");
 		fs.mkdirSync(dir);
 		for (const name of names) fs.writeFileSync(path.join(dir, name), "");
-		return { directory, files: () => fs.readdirSync(dir).sort() };
+		return {
+			directory,
+			files: () => fs.readdirSync(dir).sort(),
+			brains: () => (fs.existsSync(brain) ? fs.readdirSync(brain).sort() : []),
+			addBrainFile: (session: string, relativePath: string, content = "data") => {
+				const target = path.join(brain, session, relativePath);
+				fs.mkdirSync(path.dirname(target), { recursive: true });
+				fs.writeFileSync(target, content);
+				return target;
+			},
+		};
 	}
 
 	it("removes exactly the four files of a UUID session", () => {
@@ -117,4 +129,33 @@ describe("removeConversation", () => {
 		expect(() => removeConversation(sid, store.directory)).not.toThrow();
 		expect(store.files()).toEqual([`${sid}.db`]);
 	});
+
+	it("removes both the four conversation files and brain/<sid>/ recursively while keeping sibling brain dirs intact", () => {
+		const store = conversations([".db", ".db-shm", ".db-wal", ".meta", "-other.db"].map((suffix) => sid + suffix));
+		store.addBrainFile(sid, path.join("nested", "file.txt"), "discard");
+		const siblingFile = store.addBrainFile(otherSid, "keep.txt", "keep");
+
+		removeConversation(sid, store.directory);
+
+		expect(store.files()).toEqual([`${sid}-other.db`]);
+		expect(store.brains()).toEqual([otherSid]);
+		expect(fs.existsSync(path.join(store.directory, "brain", sid))).toBe(false);
+		expect(fs.readFileSync(siblingFile, "utf8")).toBe("keep");
+	});
+
+	it.each(["../x", "", `${sid.toUpperCase()}/x`, `../${sid}`, "x"])(
+		"leaves brain directories intact when given a non-UUID session id: %j",
+		(id) => {
+			const store = conversations([`${sid}.db`, "x.db"]);
+			const targetFile = store.addBrainFile(sid, path.join("nested", "file.txt"), "keep-uuid");
+			const otherFile = store.addBrainFile("x", "keep.txt", "keep-non-uuid");
+
+			removeConversation(id, store.directory);
+
+			expect(store.files()).toEqual([`${sid}.db`, "x.db"]);
+			expect(store.brains()).toEqual([sid, "x"].sort());
+			expect(fs.readFileSync(targetFile, "utf8")).toBe("keep-uuid");
+			expect(fs.readFileSync(otherFile, "utf8")).toBe("keep-non-uuid");
+		},
+	);
 });

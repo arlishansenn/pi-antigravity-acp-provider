@@ -1,6 +1,6 @@
 ---
 name: verify-pi-antigravity-acp-provider
-description: "Drive a pi-antigravity-acp-provider checkout through the real Pi CLI and the real Antigravity ACP runtime: doctor checks, Google Antigravity Section 6 ToS & ACP CLI invocation compliance audit (Ed25519/SHA-256 unmodified binary, clean argv without --agent, dual-proxy zero-exfiltration proof, warm-session reuse, orphan-free exit), Pi tool round trips with mid-turn steer delivery, warm-session PDF rotation and manual /antigravity-acp reset over RPC, and evidence under ~/.cache/verify-pi-antigravity-acp-provider. Use to prove provider behavior and Google ACP calling compliance end to end after changing src/acp, src/runtime.ts, or src/stream, before opening a PR, or when auditing Antigravity CLI invocation safety."
+description: "Drive a pi-antigravity-acp-provider checkout through the real Pi CLI and the real Antigravity ACP runtime: doctor checks, Google Antigravity Section 6 ToS & ACP CLI invocation compliance audit (Ed25519/SHA-256 unmodified binary, clean argv without --agent, dual-proxy zero-exfiltration proof, warm-session reuse, orphan-free exit), Pi tool round trips with mid-turn steer delivery, warm-session PDF rotation and manual /antigravity-acp reset over RPC, isolated GEMINI_HOME session disk cleanup verification, and evidence under ~/.cache/verify-pi-antigravity-acp-provider. Use to prove provider behavior and Google ACP calling compliance end to end after changing src/acp, src/runtime.ts, or src/stream, before opening a PR, or when auditing Antigravity CLI invocation safety."
 ---
 
 # Verify pi-antigravity-acp-provider
@@ -11,14 +11,14 @@ Every step runs through `bin/verify.sh`. Run it from any directory. `VERIFY_REPO
 
 ## Launch
 
-No server. Each steer drive starts a short-lived `pi -p` process in a scratch directory; `agy-compliance` and `warm-pdf-reset` drive multi-turn `pi --mode rpc` processes in scratch directories. Install dependencies once per checkout.
+No server. Each steer drive starts a short-lived `pi -p` process in a scratch directory; `agy-compliance`, `warm-pdf-reset`, and `session-disk-cleanup` drive multi-turn `pi --mode rpc` processes in scratch directories. Install dependencies once per checkout.
 
 ```sh
 npm ci                       # in the checkout
 VERIFY_REPO_ROOT=/path/to/checkout .pi/skills/verify-pi-antigravity-acp-provider/bin/verify.sh all
 ```
 
-`all` runs doctor, `agy-compliance`, `prefer-pi-bash`, `steer-tool`, `steer-large-tool`, `warm-pdf-reset`, then `cleanup`, and exits non-zero on any FAIL. `MODEL=antigravity-acp/<id>` overrides the model (default `antigravity-acp/gemini-4-hydrogen`). `PI_BIN` overrides the Pi executable. `TURN_TIMEOUT` bounds one drive/turn in seconds (default 300). `STRICT_GOOGLE_CLIENT_INFO=1` upgrades a non-default ACP `clientInfo.name` allowlist alias from `WARN` to `FAIL`.
+`all` runs doctor, `agy-compliance`, `prefer-pi-bash`, `steer-tool`, `steer-large-tool`, `warm-pdf-reset`, `session-disk-cleanup`, then `cleanup`, and exits non-zero on any FAIL. `MODEL=antigravity-acp/<id>` overrides the model (default `antigravity-acp/gemini-4-hydrogen`). `PI_BIN` overrides the Pi executable. `TURN_TIMEOUT` bounds one drive/turn in seconds (default 300). `STRICT_GOOGLE_CLIENT_INFO=1` upgrades a non-default ACP `clientInfo.name` allowlist alias from `WARN` to `FAIL`.
 
 ## Doctor
 
@@ -35,6 +35,7 @@ Read-only, no model turn. Checks `pi` and `node` on PATH, the provider entry `ex
 - `verify.sh steer-tool`: a fresh print-mode Pi session loads the provider and `bin/steer-extension.ts`, which registers the tool `verify_hold_and_steer`. The prompt asks the model to call that tool once and then reply with the `STEER_TOKEN` value of any message that reached it while the tool ran. The tool mints a random token, writes it to `token.txt` in the evidence directory, delivers it through `pi.sendMessage(..., { deliverAs: "steer" })`, and returns `done`. That is the shape pi-herdr-agents uses for `subagent_result` and pi-bg-tasks for completion notices. The token exists only in the steer message, so a reply that carries it proves the provider delivered the steer to the model in the same turn. `NO_STEER` or any reply without the token is a FAIL. Details in [features/mid-turn-steer.md](features/mid-turn-steer.md).
 - `verify.sh steer-large-tool`: runs the same round trip with `VERIFY_TOOL_RESULT_BYTES=12000` so Antigravity spills the MCP `CallToolResult` to `.system_generated/steps/<N>/output.txt`, and instructs the model not to call `view_file`. Passing proves the provider held back the steer from the oversized `CallToolResult` and automatically drained it via a warm `session/prompt` before ending the Pi turn.
 - `verify.sh warm-pdf-reset`: drives a multi-turn `pi --mode rpc` session in a scratch directory containing a synthetic 1-page `doc.pdf` with a freshly minted `PDF_ROTATE_TOKEN_<hex>`. Turn 1 reads `doc.pdf` through Antigravity's native `view_file` tool and asserts `/antigravity-acp status` reports a `native-binary:doc.pdf` rotation with `Active bindings: 0`. Turn 2 asks for the token without reading any files, asserting continuity across the fresh reconstructed ACP session (`pollution=none`, `session=<id2>`). Turn 3 sends `/antigravity-acp reset` via RPC, runs another prompt (`RESET_OK`), and asserts a brand-new ACP session (`id3 !== id2`). Details in [features/warm-session-health.md](features/warm-session-health.md).
+- `verify.sh session-disk-cleanup`: isolates `GEMINI_HOME` and `PI_CODING_AGENT_DIR` inside `VERIFY_SCRATCH_DIR` (copying only `acp_token.json` and `settings.json` with mode `0600`, then deleting the scratch copy in `finally`), runs `discoverModels`, an ephemeral `cacheRetention: "none"` turn, persistent RPC Turn 1, `/antigravity-acp reset`, persistent RPC Turn 2, and clean Pi exit. Asserts `0` entries in `conversations/` and `brain/` after `discoverModels`, after the ephemeral turn, and after `/antigravity-acp reset`, and asserts only the active persistent `acpSessionId` exists after Turn 1, Turn 2, and clean exit. Details in [features/session-disk-cleanup.md](features/session-disk-cleanup.md).
 
 ## Evidence
 
@@ -42,13 +43,14 @@ Each run writes to `~/.cache/verify-pi-antigravity-acp-provider/<timestamp>-<cas
 
 - `run.env` holds the checkout path, its HEAD, the model, the Pi version, and the scratch directory.
 - `token.txt` holds the minted token (`AGY_COMPLIANCE_...`, `PI_BASH_TOKEN_...`, `STEER-...`, or `PDF_ROTATE_TOKEN_...`).
-- `pi-events.jsonl` (steer drives) or `rpc-events.jsonl` (`agy-compliance`, `prefer-pi-bash`, `warm-pdf-reset`) holds the raw event stream.
+- `pi-events.jsonl` (steer drives) or `rpc-events.jsonl` (`agy-compliance`, `prefer-pi-bash`, `warm-pdf-reset`, `session-disk-cleanup`) holds the raw event stream.
 - `compliance.json`, `parent-proxy.jsonl`, and `acp-child-proxy.jsonl` (`agy-compliance`) hold the live binary integrity, OS process tree argv, dual-proxy connection logs, warm-session reuse metrics, and secret-leak scan results.
+- `before-after-disk.txt` and `summary.json` (`session-disk-cleanup`) hold per-phase `conversations/` and `brain/` snapshots, `sessions.json` mappings, and pass/fail checks (never credential files).
 - `pi-final-reply.txt` holds the extracted final assistant text; `warm-pdf-reset` also writes `turn1-reply.txt`, `turn2-reply.txt`, `turn3-reply.txt`, `status-after-turn1.txt`, `status-after-turn2.txt`, `status-after-reset.txt`, `status-after-turn3.txt`, and `summary.json`.
 - `pi-stderr.log` holds provider and runtime stderr.
 - `sessions/` holds the Pi session files written through `--session-dir`.
 
-A PASS needs the minted token in the reply (and for `agy-compliance` / `prefer-pi-bash` / `warm-pdf-reset`, the observed proxy/process/side-effect/session invariants). The model saying it received a message or complied with policy is not evidence.
+A PASS needs the minted token in the reply (and for `agy-compliance` / `prefer-pi-bash` / `warm-pdf-reset` / `session-disk-cleanup`, the observed proxy/process/side-effect/session/disk invariants). The model saying it received a message or complied with policy is not evidence.
 
 ## Cleanup
 
@@ -60,17 +62,19 @@ Kills only the Pi PID recorded in `pids` (and its children) if it is still alive
 
 ## Helpers
 
-- `bin/verify.sh`: doctor, agy-compliance, prefer-pi-bash, steer-tool, steer-large-tool, warm-pdf-reset, cleanup, all.
+- `bin/verify.sh`: doctor, agy-compliance, prefer-pi-bash, steer-tool, steer-large-tool, warm-pdf-reset, session-disk-cleanup, cleanup, all.
 - `bin/agy-compliance.mjs`: preflight and live Google Antigravity ACP CLI invocation compliance verifier.
 - `bin/prefer-pi-bash.mjs`: Node RPC driver proving native `run_command` is blocked and redirected to Pi's bridged `bash` (`pi_bash`).
 - `bin/steer-extension.ts`: Pi extension that registers `verify_hold_and_steer`. Loaded with `-e`; never installed.
 - `bin/warm-pdf-reset.mjs`: Node RPC driver for the 3-turn PDF rotation + `/antigravity-acp reset` drive.
+- `bin/session-disk-cleanup.mjs`: isolated-`GEMINI_HOME` verifier for `discoverModels`, ephemeral turns, `/antigravity-acp reset`, and persistent session preservation across `conversations/` and `brain/`.
 - `bin/final-reply.mjs <pi-events.jsonl>`: prints the final assistant text from a print-mode event stream.
 - `bin/fault-proxy.mjs` and `bin/fault-run.sh <pass|stall|swallow|close> <host-regex> <port>`: inject a fault on one upstream host in front of the real runtime. See [features/upstream-failures.md](features/upstream-failures.md).
 
 ## Gotchas
 
-- `all` spends real model turns across `steer-tool`, `steer-large-tool`, and `warm-pdf-reset`. Point `MODEL` at a fast, cheap catalog model (default `antigravity-acp/gemini-4-hydrogen`) unless the feature needs another.
+- `all` spends real model turns across `agy-compliance`, `prefer-pi-bash`, `steer-tool`, `steer-large-tool`, `warm-pdf-reset`, and `session-disk-cleanup`. Point `MODEL` at a fast, cheap catalog model (default `antigravity-acp/gemini-4-hydrogen`) unless the feature needs another.
+- `session-disk-cleanup` copies `acp_token.json` and `settings.json` only into `VERIFY_SCRATCH_DIR` with mode `0600` and deletes them in `finally`; never copy scratch credential files into the evidence directory.
 - Hook-like behavior in the provider never reaches an already running Pi session; every drive starts a fresh process, so a checkout edit is picked up by the next run.
 - `--no-extensions` drops every other extension, including pi-bg-tasks and pi-herdr-agents. That is intentional: the steer arrives from the verification tool, not from a side effect of another extension.
 - The permission broker has no real-surface drive yet. Pi in print mode cannot answer a permission prompt, so that path is covered at protocol level by `test/steer-continuation.test.ts` only.
