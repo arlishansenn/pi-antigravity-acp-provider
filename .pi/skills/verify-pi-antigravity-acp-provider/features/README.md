@@ -11,6 +11,7 @@ This directory is the maintained source for verifying the user-facing behavior o
 | [Permission broker](permission-broker.md) | `antigravity_acp_permission` tool call | protocol-level only (`test/steer-continuation.test.ts`) |
 | [Session restore](session-restore.md) | `pi --continue` after a restart | protocol-level only (`test/session-store*.test.ts`) |
 | [Warm session health & reset](warm-session-health.md) | native PDF `view_file` rotation and `/antigravity-acp reset` | driven by `verify.sh warm-pdf-reset` |
+| [Session disk cleanup](session-disk-cleanup.md) | `discoverModels`, ephemeral turns, `/antigravity-acp reset`, and clean exit disk state in isolated `GEMINI_HOME` | driven by `verify.sh session-disk-cleanup` |
 | [Upstream failures](upstream-failures.md) | a backend, network, or sign-in failure | driven by `fault-run.sh` |
 
 ## Baseline preconditions

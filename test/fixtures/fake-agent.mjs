@@ -174,6 +174,9 @@ for await (const line of rl) {
 			fs.mkdirSync(conversations, { recursive: true });
 			for (const suffix of [".db", ".db-shm", ".db-wal"]) fs.writeFileSync(path.join(conversations, sessionId + suffix), "");
 			fs.writeFileSync(path.join(conversations, `${sessionId}.meta`), JSON.stringify({ cwd: params.cwd }));
+			const brainDir = path.join(process.env.GEMINI_HOME, "antigravity-acp", "brain", sessionId, ".system_generated");
+			fs.mkdirSync(brainDir, { recursive: true });
+			fs.writeFileSync(path.join(brainDir, "log.txt"), `session=${sessionId}\n`);
 		}
 		if (process.env.FAKE_AGENT_WRITE_RUN_WORKFLOW === "1" && params.cwd) {
 			const skillDir = path.join(params.cwd, "skills", "system", "run-workflow");
