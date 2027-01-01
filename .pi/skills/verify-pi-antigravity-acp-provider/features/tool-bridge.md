@@ -19,7 +19,7 @@ Preconditions: `verify.sh doctor` passes.
   - `.pi/skills/verify-pi-antigravity-acp-provider/bin/verify.sh steer-tool`
   - Observable result: `pi-events.jsonl` has an assistant `toolCall` for `verify_hold_and_steer` with the thinking line `[Antigravity tool: pi-bridge_pi_verify_hold_and_steer — in_progress]`, a `toolResult` with text `done`, and the drive ends with `PASS steer-tool` or a FAIL that still shows the result returned.
 - Cover parallel calls at protocol level:
-  - `npx vitest run test/runtime-safety.test.ts -t "parallel"`
+  - `npx vitest run test/runtime.test.ts -t "parallel"`
   - Observable result: passed.
 
 ## Gotchas

@@ -20,8 +20,8 @@ A message Pi appends with `deliverAs: "steer"` while the model's turn is still o
 Preconditions: `verify.sh doctor` passes; the account is logged in to the runtime.
 
 - Run the real drives (inline small tool + oversized spilled tool):
-  - `MODEL=antigravity-acp/gemini-3.8-flash .pi/skills/verify-pi-antigravity-acp-provider/bin/verify.sh all`
-  - Observable result: `PASS doctor`, `PASS steer-tool`, and `PASS steer-large-tool`. In `steer-large-tool`, `verify_hold_and_steer` returns > 12,000 bytes so `agy` spills the MCP tool output to `output.txt`, yet the model still replies with the exact `STEER-...` token without calling `view_file` because the provider held back the steer from the oversized `CallToolResult` and automatically drained it via a warm `session/prompt` before ending the Pi turn.
+  - `.pi/skills/verify-pi-antigravity-acp-provider/bin/verify.sh steer-tool` and `.pi/skills/verify-pi-antigravity-acp-provider/bin/verify.sh steer-large-tool`
+  - Check for `PASS steer-tool` and `PASS steer-large-tool`. Both require the unpredictable token in the reply. The large case requests 12,000 padding bytes. The reply alone does not prove that a spill occurred or that `view_file` was never called.
 - Prove the harness detects the bug on an unfixed build:
   - `VERIFY_REPO_ROOT=/path/to/checkout@main .pi/skills/verify-pi-antigravity-acp-provider/bin/verify.sh steer-tool`
   - Observable result on a build without the fix: `FAIL steer-tool: reply lacks steer token ...` and `pi-final-reply.txt` reads `NO_STEER`.

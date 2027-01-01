@@ -5,7 +5,7 @@ A Pi session that used an `antigravity-acp/*` model resumes its warm Antigravity
 ## Sub-features
 
 - `restore-warm`: `pi --continue` reuses the saved ACP session id and ledger.
-- `restore-stale`: a changed history prefix or instructions rebuild the session.
+- `restore-stale`: a changed conversation prefix forces reconstruction. Instruction changes alone can travel as a prompt update.
 
 ## How to get to it (user POV)
 
@@ -15,10 +15,11 @@ A Pi session that used an `antigravity-acp/*` model resumes its warm Antigravity
 
 Preconditions: none for the protocol-level recipe.
 
-- Protocol-level only:
-  - `npx vitest run test/session-store.test.ts test/session-store-concurrency.test.ts test/runtime-safety.test.ts -t "restor"`
+- Run `.pi/skills/verify-pi-antigravity-acp-provider/bin/rpc-check.py` with Python 3 on macOS or Linux. `initial.json` and `resume.json` must agree on the session ID. Require `restored=true` and token recall after `--continue`.
+- Protocol cases:
+  - `npx vitest run test/session-store.test.ts test/session-store-concurrency.test.ts test/runtime-safety.test.ts test/runtime.test.ts`
   - Observable result: passed.
 
 ## Gotchas
 
-- The ledger is keyed by Pi session id and stored under the real HOME; a drive that isolates HOME starts cold.
+- The ledger is keyed by Pi session id and stored under `PI_CODING_AGENT_DIR` or `~/.pi/agent`. Keep the same agent directory, `GEMINI_HOME`, session directory and working directory across the restart.

@@ -74,4 +74,4 @@ server.on("connect", async (request, client, head) => {
 	client.on("error", () => undefined);
 	target.on("error", () => undefined);
 });
-server.listen(port, "127.0.0.1", () => log({ kind: "listening", port, mode: options.mode, match: options.match, threshold, upstream: options.upstream ?? null }));
+server.listen(port, "127.0.0.1", () => log({ kind: "listening", port, mode: options.mode, match: options.match, threshold, hasUpstream: Boolean(upstream) }));
