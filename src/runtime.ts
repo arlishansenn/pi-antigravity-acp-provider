@@ -163,6 +163,7 @@ interface Binding {
 	toolFingerprint: string;
 	omittedTools: ToolOmission[];
 	turnCompletion: Promise<void> | undefined;
+	turnCompletionWaiters: Set<() => void>;
 	abortRequested: boolean;
 	piSessionId: string | undefined;
 	restored: boolean;
@@ -760,11 +761,13 @@ export class AntigravityRuntime {
 
 	private async runQueued(
 		model: AntigravityModel,
-		context: Context,
+		initialContext: Context,
 		options: SimpleStreamOptions,
 		writer: PiEventWriter,
 		explicitNoTools = false,
 	): Promise<void> {
+		let context: Context | undefined = initialContext;
+		initialContext = undefined as unknown as Context;
 		this.assertActive();
 		const epoch = this.bindingEpoch;
 		// One-off requests (e.g. compaction summaries) never keep or save a session.
@@ -817,10 +820,13 @@ export class AntigravityRuntime {
 			if (binding.permission || binding.pendingTools.size > 0) {
 				const permission = binding.permission;
 				const permissionMatch = permission ? findPermissionResult(context, permission.id) : undefined;
-				const results = [...binding.pendingTools.values()].map((pending) => ({
-					pending,
-					message: findToolResult(context, pending.invocation.id, pending.invocation.name),
-				}));
+				const results: Array<{ pending: PendingPiTool; message: ToolResultMessage | undefined }> = [];
+				for (const pending of binding.pendingTools.values()) {
+					results.push({
+						pending,
+						message: findToolResult(context, pending.invocation.id, pending.invocation.name),
+					});
+				}
 				if ((permission && !permissionMatch) || results.some((result) => result.message === undefined)) {
 					cancelPermission(binding);
 					cancelPiTools(binding, "Pi continued without returning every requested tool result");
@@ -829,7 +835,6 @@ export class AntigravityRuntime {
 					binding = await this.getBinding(key, model, acpModelId, options.apiKey, writer, tools, options.signal, undefined, denyNativeTools);
 				} else {
 					binding.writer = writer;
-					binding.latestContext = context;
 					this.touchBinding(binding);
 					const delivered = new Set<Context["messages"][number]>();
 					for (const { message } of results) delivered.add(message as ToolResultMessage);
@@ -857,6 +862,9 @@ export class AntigravityRuntime {
 						inlineCarrier = selectInlineCarrier(results, undelivered);
 						binding.deliveredHeldBack = inlineCarrier ? [] : undelivered.map(messageFingerprint);
 					}
+					// Only retain latestContext while undelivered messages actually remain to drain
+					// after the outer prompt completes; otherwise allow the request context to be GC'd.
+					binding.latestContext = binding.deliveredHeldBack.length > 0 ? context : undefined;
 					binding.deliveredCount = conversation.length;
 					binding.deliveredFingerprint = messagesFingerprint(conversation);
 					this.commitProgress(binding);
@@ -882,7 +890,14 @@ export class AntigravityRuntime {
 							permission.resolve({ outcome: { outcome: "cancelled" } });
 						}
 					}
-					await this.awaitContinuation(binding, options.signal);
+					// Release large continuation inputs before awaiting the slice outcome.
+					context = undefined;
+					delivered.clear();
+					conversation.length = 0;
+					undelivered.length = 0;
+					results.length = 0;
+					inlineCarrier = undefined;
+					await this.awaitContinuation(binding, options.signal, writer);
 					if (!writer.finished) {
 						writer.fail(
 							new AntigravityAcpError("protocol", permission
@@ -985,7 +1000,7 @@ export class AntigravityRuntime {
 					!(binding.instructionsFingerprint === undefined && nextInstructions === "")
 						? formatInstructionUpdate(binding.instructionsText, nextInstructions).text
 						: undefined;
-				const parts = adaptPromptToCapabilities(
+				let parts: PromptParts | undefined = adaptPromptToCapabilities(
 					buildPromptParts(context, fresh, unseenStart, heldBack, instructionUpdate, {
 						maxReconstructionTurns: this.maxReconstructionTurns,
 						...(this.maxPromptBytes !== undefined ? { maxPromptBytes: this.maxPromptBytes } : {}),
@@ -1015,7 +1030,7 @@ export class AntigravityRuntime {
 				binding.deliveredInstructionsFingerprint = nextInstructionsFingerprint;
 				binding.deliveredInstructionsText = nextInstructions;
 				binding.deliveredHeldBack = [];
-				binding.latestContext = context;
+				binding.latestContext = undefined;
 				binding.contextUsed = undefined;
 				binding.inferences = 0;
 				binding.turnCompletion = new Promise<void>((resolve) => {
@@ -1028,10 +1043,19 @@ export class AntigravityRuntime {
 					options.signal.addEventListener("abort", onTurnAbort, { once: true });
 					if (options.signal.aborted) onTurnAbort();
 				}
-				if (parts.seedPrompts.length > 0) {
+				// Release the raw turn context and conversation arrays before the long-lived
+				// ACP prompt starts; any held-back drain populates binding.latestContext on continuation.
+				let seedPrompts: ContentBlock[][] | undefined = parts.seedPrompts;
+				let initialPrompt: ContentBlock[] | undefined = parts.prompt;
+				parts = undefined;
+				context = undefined;
+				conversation.length = 0;
+				heldBack.length = 0;
+				if (seedPrompts.length > 0) {
 					dropUncommittedSeededBinding = true;
-					await this.runSeedTurns(binding, parts.seedPrompts, model, key, epoch, sessionEpoch, options.signal);
+					await this.runSeedTurns(binding, seedPrompts, model, key, epoch, sessionEpoch, options.signal);
 				}
+				seedPrompts = undefined;
 				const reconcilePromptResponse = (promptResponse: PromptResponse, replyText: string): PiEventWriter => {
 					const currentWriter = binding.writer ?? writer;
 					if (binding.abortRequested) throw abortError();
@@ -1072,10 +1096,12 @@ export class AntigravityRuntime {
 					return currentWriter;
 				};
 				binding.health.onPromptStart(this.now());
-				let response = await binding.connection.prompt(
-					{ sessionId: binding.session.sessionId, prompt: parts.prompt },
+				const promptCall = binding.connection.prompt(
+					{ sessionId: binding.session.sessionId, prompt: initialPrompt },
 					options.signal,
 				);
+				initialPrompt = undefined;
+				let response = await promptCall;
 				binding.health.onPromptEnd(this.now());
 				let activeWriter = reconcilePromptResponse(response, writerReplyText(binding.writer ?? writer));
 				dropUncommittedSeededBinding = false;
@@ -1087,7 +1113,11 @@ export class AntigravityRuntime {
 					response.stopReason !== "max_tokens" &&
 					response.stopReason !== "max_turn_requests"
 				) {
-					const drainContext = binding.latestContext ?? context;
+					const drainContext = binding.latestContext;
+					if (!drainContext) {
+						binding.deliveredHeldBack = [];
+						break;
+					}
 					const pendingHeld = heldBackMessages(drainContext, binding.deliveredHeldBack);
 					if (pendingHeld.length === 0) {
 						binding.deliveredHeldBack = [];
@@ -1261,6 +1291,7 @@ export class AntigravityRuntime {
 				cancelPiTools(binding, "Antigravity prompt ended before Pi returned the tool result");
 				clearNativeToolTracking(binding);
 				completeTurn?.();
+				notifyTurnCompletionWaiters(binding);
 				binding.turnCompletion = undefined;
 				binding.abortRequested = false;
 				binding.writer = undefined;
@@ -1347,16 +1378,13 @@ export class AntigravityRuntime {
 		}
 	}
 
-	private async awaitContinuation(binding: Binding, signal?: AbortSignal): Promise<void> {
+	private async awaitContinuation(binding: Binding, signal?: AbortSignal, writer?: PiEventWriter): Promise<void> {
 		const completion = binding.turnCompletion;
 		if (!completion) throw new AntigravityAcpError("protocol", "Antigravity prompt ended before Pi could continue");
-		if (!signal) {
-			await completion;
-			return;
-		}
+		if (writer?.finished) return;
 		let killTimer: ReturnType<typeof setTimeout> | undefined;
 		const abort = () => {
-			if (binding.turnCompletion !== completion || binding.abortRequested) return;
+			if (writer?.finished || binding.turnCompletion !== completion || binding.abortRequested) return;
 			abortTurn(binding);
 			void binding.connection.cancel(binding.session.sessionId).catch(() => undefined);
 			killTimer = setTimeout(() => {
@@ -1364,12 +1392,35 @@ export class AntigravityRuntime {
 			}, 1_500);
 			killTimer.unref?.();
 		};
-		if (signal.aborted) abort();
-		else signal.addEventListener("abort", abort, { once: true });
+		if (signal) {
+			if (signal.aborted) abort();
+			else signal.addEventListener("abort", abort, { once: true });
+		}
+		const waiters = binding.turnCompletionWaiters;
+		if (!waiters && !writer) {
+			try {
+				await completion;
+			} finally {
+				signal?.removeEventListener("abort", abort);
+				if (killTimer) clearTimeout(killTimer);
+			}
+			return;
+		}
+		let done!: () => void;
+		const settled = new Promise<void>((resolve) => {
+			done = resolve;
+		});
+		if (waiters) waiters.add(done);
+		else void completion.then(done, done);
+		const unsubscribeWriter = writer?.onFinish(done);
 		try {
-			await completion;
+			if (!writer?.finished && binding.turnCompletion === completion) {
+				await settled;
+			}
 		} finally {
-			signal.removeEventListener("abort", abort);
+			unsubscribeWriter?.();
+			waiters?.delete(done);
+			signal?.removeEventListener("abort", abort);
 			if (killTimer) clearTimeout(killTimer);
 		}
 	}
@@ -1559,6 +1610,7 @@ export class AntigravityRuntime {
 				toolFingerprint: piToolFingerprint(tools),
 				omittedTools,
 				turnCompletion: undefined,
+				turnCompletionWaiters: new Set(),
 				abortRequested: false,
 				piSessionId,
 				restored,
@@ -2034,6 +2086,15 @@ function lastHistoryContextTokens(messages: Context["messages"], model: Antigrav
 		if (tokens > 0) return tokens;
 	}
 	return undefined;
+}
+
+function notifyTurnCompletionWaiters(binding: Binding): void {
+	if (binding.turnCompletionWaiters.size === 0) return;
+	const waiters = [...binding.turnCompletionWaiters];
+	binding.turnCompletionWaiters.clear();
+	for (const wake of waiters) {
+		wake();
+	}
 }
 
 function endSlice(binding: Binding, writer: PiEventWriter, reason: "stop" | "length" | "toolUse"): void {

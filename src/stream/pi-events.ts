@@ -19,9 +19,21 @@ export class PiEventWriter {
 	private open: { kind: "text" | "thinking"; index: number } | undefined;
 	private started = false;
 	private terminal = false;
+	private readonly finishListeners = new Set<() => void>();
 
 	get finished(): boolean {
 		return this.terminal;
+	}
+
+	onFinish(listener: () => void): () => void {
+		if (this.terminal) {
+			listener();
+			return () => undefined;
+		}
+		this.finishListeners.add(listener);
+		return () => {
+			this.finishListeners.delete(listener);
+		};
 	}
 
 	constructor(model: Model<Api>) {
@@ -85,6 +97,7 @@ export class PiEventWriter {
 		this.message.stopReason = reason;
 		this.stream.push({ type: "done", reason, message: this.message });
 		this.stream.end();
+		this.notifyFinished();
 	}
 
 	fail(cause: unknown, aborted = false): void {
@@ -99,6 +112,16 @@ export class PiEventWriter {
 			error: this.message,
 		});
 		this.stream.end();
+		this.notifyFinished();
+	}
+
+	private notifyFinished(): void {
+		if (this.finishListeners.size === 0) return;
+		const listeners = [...this.finishListeners];
+		this.finishListeners.clear();
+		for (const listener of listeners) {
+			listener();
+		}
 	}
 
 	private ensureStarted(): void {
