@@ -22,7 +22,7 @@ Preconditions are that `verify.sh doctor` passes and the account is logged in to
   - `.pi/skills/verify-pi-antigravity-acp-provider/bin/verify.sh session-disk-cleanup`
   - Observable result is `PASS session-disk-cleanup: discoverModels=0 ephemeral=0 reset(<id1>)->0 exit(<id2>)=preserved; evidence <dir>` plus `before-after-disk.txt` and `summary.json` under the evidence directory.
   - The driver isolates `GEMINI_HOME` and `PI_CODING_AGENT_DIR` inside `VERIFY_SCRATCH_DIR`, copies only `acp_token.json` and `settings.json` with mode `0600`, and verifies seven snapshots (`0-initial`, `1-after-discoverModels`, `2-after-ephemeral-turn`, `3-after-persistent-turn1`, `4-after-reset`, `5-after-persistent-turn2`, `6-after-clean-exit`) covering `discoverModels`, an ephemeral `cacheRetention: "none"` turn, a persistent RPC turn, `/antigravity-acp reset`, a second persistent RPC turn, and clean Pi shutdown.
-- Cover `removeConversation` recursive `brain/` deletion, `verifyApiKey`, `loginGoogle`, cold reset, `resetAllSessions`, native-binary rotation, prefix-rewind drops, and persistent shutdown at protocol level:
+- Cover `removeConversation` recursive `brain/` deletion, quota, `verifyApiKey`, `loginGoogle`, cold reset, `resetAllSessions`, native-binary rotation, prefix-rewind drops, and persistent shutdown at protocol level:
   - `npx vitest run test/auth-health.test.ts test/runtime-safety.test.ts`
   - Observable result is all tests pass.
 
